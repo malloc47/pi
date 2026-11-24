@@ -726,6 +726,10 @@ export class RemoteAgentSession {
 				rebind = callback;
 			},
 			setBeforeSessionInvalidate() {},
+			/** The client's own diagnostics, reported once (pi 1.6.0). */
+			takeUnreportedDiagnostics() {
+				return local.takeUnreportedDiagnostics();
+			},
 			/** /new: the session starts a new transcript, and the client takes it up. */
 			async newSession() {
 				const result = await remote.connection.request<{ cancelled: boolean }>({ type: "new_session" });
