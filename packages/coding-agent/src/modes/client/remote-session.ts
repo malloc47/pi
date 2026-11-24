@@ -90,6 +90,11 @@ export class RemoteAgentSession {
 	private settledWaiters: Array<() => void> = [];
 	private bashChunk: ((chunk: string) => void) | undefined;
 	private readonly dialogs = new Map<string, AbortController>();
+	/** Dialogs that come before the TUI has bound (a late client's waiting ones) wait for it. */
+	private bound!: () => void;
+	private readonly uiBound = new Promise<void>((resolve) => {
+		this.bound = resolve;
+	});
 
 	private readonly connection: RpcConnection;
 	private readonly local: AgentSession;
@@ -557,6 +562,7 @@ export class RemoteAgentSession {
 	/** Binds the client's extensions to the TUI, with what they'd do to the session sent there. */
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
 		this.ui = bindings.uiContext ?? this.ui;
+		this.bound();
 		this.shutdownHandler = bindings.shutdownHandler ?? this.shutdownHandler;
 		this.routeExtensionActions();
 		await this.local.bindExtensions(bindings);
@@ -618,12 +624,18 @@ export class RemoteAgentSession {
 	// ---------------------------------------------------------------------------------------------
 
 	private async dialog(request: RpcExtensionUIRequest): Promise<void> {
-		const ui = this.ui;
+		await this.uiBound;
+		// Bound by now: bindExtensions sets it before releasing uiBound.
+		const ui = this.ui!;
 		switch (request.method) {
-			case "cancel":
-				// The session stopped waiting (its turn was aborted, or it timed out), or another client answered.
-				this.dialogs.get(request.id)?.abort();
+			case "cancel": {
+				// The session stopped waiting (its turn was aborted, or it timed out), or a relay says
+				// another client answered first.
+				const open = this.dialogs.get(request.id);
+				open?.abort();
+				if (open && request.reason) ui?.notify(`The question was ${request.reason}.`);
 				return;
+			}
 			case "notify":
 				ui?.notify(request.message, request.notifyType);
 				return;
@@ -642,10 +654,6 @@ export class RemoteAgentSession {
 				return;
 		}
 		const { id } = request;
-		if (!ui) {
-			this.connection.respond({ type: "extension_ui_response", id, cancelled: true });
-			return;
-		}
 		const controller = new AbortController();
 		this.dialogs.set(id, controller);
 		const { signal } = controller;

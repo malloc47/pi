@@ -286,7 +286,7 @@ export type RpcExtensionUIRequest =
 	| { type: "extension_ui_request"; id: string; method: "setTitle"; title: string }
 	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string }
 	/** The session stopped waiting on dialog `id` (aborted or timed out); a client closes it. */
-	| { type: "extension_ui_request"; id: string; method: "cancel" };
+	| { type: "extension_ui_request"; id: string; method: "cancel"; reason?: string };
 
 // ============================================================================
 // Extension UI Commands (stdin)
