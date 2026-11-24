@@ -284,7 +284,9 @@ export type RpcExtensionUIRequest =
 			widgetPlacement?: "aboveEditor" | "belowEditor";
 	  }
 	| { type: "extension_ui_request"; id: string; method: "setTitle"; title: string }
-	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string };
+	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string }
+	/** The session stopped waiting on dialog `id` (aborted or timed out); a client closes it. */
+	| { type: "extension_ui_request"; id: string; method: "cancel" };
 
 // ============================================================================
 // Extension UI Commands (stdin)

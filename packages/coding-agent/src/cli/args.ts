@@ -28,6 +28,9 @@ export interface Args {
 	sessionId?: string;
 	fork?: string;
 	sessionDir?: string;
+	/** Client mode: the command that runs the session in RPC mode, or a socket relaying one. */
+	client?: string;
+	clientSocket?: string;
 	models?: string[];
 	tools?: string[];
 	excludeTools?: string[];
@@ -183,6 +186,10 @@ export function parseArgs(args: string[]): Args {
 			result.fork = args[++i];
 		} else if (arg === "--session-dir" && i + 1 < args.length) {
 			result.sessionDir = args[++i];
+		} else if (arg === "--client" && i + 1 < args.length) {
+			result.client = args[++i];
+		} else if (arg === "--client-socket" && i + 1 < args.length) {
+			result.clientSocket = args[++i];
 		} else if (arg === "--models" && i + 1 < args.length) {
 			result.models = args[++i]
 				.split(",")
@@ -362,6 +369,8 @@ ${chalk.bold("Options:")}
   --fork <path|id>               Fork a session by file path or full/partial ID into the current directory
   --session-dir <dir>            Directory for session storage and lookup (overrides ${ENV_SESSION_DIR} and the sessionDir setting)
   --agent-dir <dir>              Config directory for settings, auth, and resources (overrides ${ENV_AGENT_DIR})
+  --client <command>             Client mode: run the TUI here on a session <command> runs in RPC mode
+  --client-socket <path>         Client mode: run the TUI here on a session a Unix socket relays
   --no-session                   Don't save session (ephemeral)
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for Ctrl+P cycling

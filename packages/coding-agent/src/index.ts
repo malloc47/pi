@@ -197,6 +197,8 @@ export type {
 	UIPromptKind,
 	UIPromptStartEvent,
 	UsageRecord,
+	RemoteUiRequestEvent,
+	RemoteUiRequestEventResult,
 	UserBashEvent,
 	UserBashEventResult,
 	WidgetPlacement,

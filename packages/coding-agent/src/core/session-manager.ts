@@ -1154,6 +1154,22 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Client mode: take entries from a session another process holds. With `replace` they replace
+	 * every entry but the header; otherwise those not held yet are appended. Nothing is written to a
+	 * file: the session's own process keeps its transcript.
+	 */
+	mirrorEntries(entries: SessionEntry[], options: { replace?: boolean; leafId?: string | null } = {}): void {
+		const header = this.fileEntries.find((entry) => entry.type === "session");
+		const kept = options.replace
+			? []
+			: (this.fileEntries.filter((entry) => entry.type !== "session") as SessionEntry[]);
+		const held = new Set(kept.map((entry) => entry.id));
+		this.fileEntries = [...(header ? [header] : []), ...kept, ...entries.filter((entry) => !held.has(entry.id))];
+		this._buildIndex();
+		if (options.leafId && this.byId.has(options.leafId)) this.leafId = options.leafId;
+	}
+
 	isPersisted(): boolean {
 		return this.persist;
 	}

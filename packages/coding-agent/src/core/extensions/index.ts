@@ -207,6 +207,9 @@ export type {
 	UIPromptKind,
 	UIPromptStartEvent,
 	UsageRecord,
+	// Events - Remote UI (client mode)
+	RemoteUiRequestEvent,
+	RemoteUiRequestEventResult,
 	// Events - User Bash
 	UserBashEvent,
 	UserBashEventResult,

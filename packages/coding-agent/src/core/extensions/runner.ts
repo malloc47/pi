@@ -72,6 +72,8 @@ import type {
 	ProviderConfig,
 	RegisteredCommand,
 	RegisteredTool,
+	RemoteUiRequestEvent,
+	RemoteUiRequestEventResult,
 	ReplacedSessionContext,
 	ResolvedCommand,
 	ResourcesDiscoverEvent,
@@ -187,6 +189,7 @@ type RunnerEmitEvent = Exclude<
 	| ProjectTrustEvent
 	| ToolResultEvent
 	| UserBashEvent
+	| RemoteUiRequestEvent
 	| ContextEvent
 	| ContextWithSystemEvent
 	| CacheWarmingDecisionEvent
@@ -1277,6 +1280,27 @@ export class ExtensionRunner {
 		}
 
 		return result;
+	}
+
+	/** Client mode: the first client extension to answer a session's dialog draws it. */
+	async emitRemoteUiRequest(event: RemoteUiRequestEvent): Promise<RemoteUiRequestEventResult | undefined> {
+		const ctx = this.createContext();
+		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "remote_ui_request")) {
+			for (const handler of handlers) {
+				try {
+					const result = (await handler(event, ctx)) as RemoteUiRequestEventResult | undefined;
+					if (result !== undefined) return result;
+				} catch (err) {
+					this.emitError({
+						extensionPath: ext.path,
+						event: "remote_ui_request",
+						error: err instanceof Error ? err.message : String(err),
+						stack: err instanceof Error ? err.stack : undefined,
+					});
+				}
+			}
+		}
+		return undefined;
 	}
 
 	async emitUserBash(event: UserBashEvent): Promise<UserBashEventResult | undefined> {

@@ -111,8 +111,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				pendingExtensionRequests.delete(id);
 			};
 
+			// The client learns the dialog is over, so it can close what it shows (client mode).
+			const cancelled = () =>
+				output({ type: "extension_ui_request", id, method: "cancel" } as RpcExtensionUIRequest);
 			const onAbort = () => {
 				cleanup();
+				cancelled();
 				resolve(defaultValue);
 			};
 			opts?.signal?.addEventListener("abort", onAbort, { once: true });
@@ -120,6 +124,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			if (opts?.timeout) {
 				timeoutId = setTimeout(() => {
 					cleanup();
+					cancelled();
 					resolve(defaultValue);
 				}, opts.timeout);
 			}

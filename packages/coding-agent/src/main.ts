@@ -69,6 +69,7 @@ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/tru
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
+import { connectRemote, RemoteAgentSession } from "./modes/client/remote-session.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
@@ -748,7 +749,13 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		(parsed.sessionDir ? normalizePath(parsed.sessionDir) : undefined) ??
 		(envSessionDir ? expandTildePath(envSessionDir) : undefined) ??
 		startupSettingsManager.getSessionDir();
-	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
+	// Client mode: the session runs elsewhere; this process mirrors it.
+	const remote =
+		parsed.client || parsed.clientSocket
+			? await connectRemote({ command: parsed.client, socket: parsed.clientSocket }, cwd)
+			: undefined;
+	let sessionManager =
+		remote?.sessionManager ?? (await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager));
 	const missingSessionCwdIssue = getMissingSessionCwdIssue(sessionManager, cwd);
 	if (missingSessionCwdIssue) {
 		if (appMode === "interactive") {
@@ -862,7 +869,12 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 				additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
 				additionalThemePaths: resolvedThemePaths,
 				noExtensions: parsed.noExtensions,
-				disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
+				// A client acts only through the session: no MCP servers, codemode, or local models here.
+				disabledBuiltinExtensions: remote
+					? ["mcp", "codemode", "tool-search", "llama.cpp"]
+					: parsed.noMcp
+						? ["mcp"]
+						: undefined,
 				noSkills: parsed.noSkills,
 				noPromptTemplates: parsed.noPromptTemplates,
 				noThemes: parsed.noThemes,
@@ -930,7 +942,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			scopedModels: sessionOptions.scopedModels,
 			tools: sessionOptions.tools,
 			excludeTools: sessionOptions.excludeTools,
-			noTools: sessionOptions.noTools,
+			noTools: remote ? "all" : sessionOptions.noTools,
 			customTools: sessionOptions.customTools,
 		});
 		const cliThinkingOverride = parsed.thinking !== undefined || cliThinkingFromModel;
@@ -1044,11 +1056,12 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
 		announcePackageInstalls = false;
-		const interactiveMode = new InteractiveMode(runtime, {
+		const host = remote ? await RemoteAgentSession.attach(remote, runtime) : runtime;
+		const interactiveMode = new InteractiveMode(host, {
 			migratedProviders,
 			startupDiagnostics,
 			// A fallback to another model is already in startupDiagnostics.
-			modelFallbackMessage: session.model ? undefined : modelFallbackMessage,
+			modelFallbackMessage: remote || session.model ? undefined : modelFallbackMessage,
 			autoTrustOnReloadCwd,
 			initialMessage,
 			initialImages,

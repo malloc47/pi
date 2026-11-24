@@ -1191,6 +1191,30 @@ export interface UserBashEvent {
 }
 
 // ============================================================================
+// Client Mode Events
+// ============================================================================
+
+/**
+ * Client mode: a dialog that an extension in the session (another process) asked for. Fired in the
+ * client, so an extension's client half can draw it, for instance as a custom component, and answer
+ * it. Return undefined to leave it to pi's own dialog. `signal` aborts when the session stops waiting.
+ */
+export interface RemoteUiRequestEvent {
+	type: "remote_ui_request";
+	method: "select" | "confirm" | "input" | "editor";
+	title: string;
+	options?: string[];
+	message?: string;
+	placeholder?: string;
+	prefill?: string;
+	timeout?: number;
+	signal: AbortSignal;
+}
+
+/** The answer the session's extension gets: a value (select, input, editor), a confirmation, or nothing. */
+export type RemoteUiRequestEventResult = { value?: string; confirmed?: boolean; cancelled?: boolean };
+
+// ============================================================================
 // Input Events
 // ============================================================================
 
@@ -1462,6 +1486,7 @@ export type ExtensionEvent =
 	| ModelSelectEvent
 	| ThinkingLevelSelectEvent
 	| UserBashEvent
+	| RemoteUiRequestEvent
 	| InputEvent
 	| ToolCallEvent
 	| ToolResultEvent;
@@ -1716,6 +1741,10 @@ export interface ExtensionAPI {
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): () => void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): () => void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): () => void;
+	on(
+		event: "remote_ui_request",
+		handler: ExtensionHandler<RemoteUiRequestEvent, RemoteUiRequestEventResult>,
+	): () => void;
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): () => void;
 
 	// =========================================================================
