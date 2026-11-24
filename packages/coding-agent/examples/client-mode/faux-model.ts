@@ -65,9 +65,15 @@ export default function fauxModel(pi: ExtensionAPI): void {
 			);
 		}
 		if (/decide/i.test(said)) {
-			return fauxAssistantMessage([fauxText("A few things for you to decide."), fauxToolCall("decide", DECISIONS)], {
-				stopReason: "toolUse",
-			});
+			return fauxAssistantMessage(
+				[
+					fauxText("A few things for you to decide."),
+					fauxToolCall("decide", DECISIONS as unknown as Parameters<typeof fauxToolCall>[1]),
+				],
+				{
+					stopReason: "toolUse",
+				},
+			);
 		}
 		if (/long/i.test(said)) {
 			const paragraph =
