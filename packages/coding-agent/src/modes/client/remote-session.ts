@@ -586,6 +586,7 @@ export class RemoteAgentSession {
 					}).catch(report);
 				},
 				appendEntry: refuse("pi.appendEntry"),
+				appendUsage: refuse("pi.appendUsage"),
 				setSessionName: (name) => this.setSessionName(name),
 				getSessionName: () => this.sessionName,
 				setLabel: refuse("pi.setLabel"),
