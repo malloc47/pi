@@ -112,7 +112,7 @@ async function localRuntime(sessionManager: Harness["sessionManager"]): Promise<
 	});
 	const runtime = {
 		session: harness.session,
-		services: {},
+		services: { cwd: clientDir },
 		cwd: clientDir,
 		diagnostics: [],
 		takeUnreportedDiagnostics: () => [],
@@ -251,8 +251,9 @@ describe("client mode on a session in another process", () => {
 		const templates = session.promptTemplates.map((template) => template.name);
 		expect(templates).toEqual(expect.arrayContaining(["review", "standup"]));
 		expect(templates.indexOf("review")).toBeLessThan(templates.indexOf("standup"));
-		// What's loaded here is the client's own.
+		// What's loaded here is the client's own, from the client's directory, which the runtime keeps.
 		expect(loader.getExtensions().extensions.map((extension) => extension.path)).toEqual(["<inline:client-half>"]);
+		expect(host.services.cwd).toBe(clientDir);
 	}, 30_000);
 
 	test("the session's commands complete in the client; one both halves have runs in the session, one only the client has runs here", async () => {
@@ -428,4 +429,27 @@ describe("a client that can't start", () => {
 		expect(run.stderr).toContain("Client mode couldn't open the session `exit 3` runs: the session exited (code 3).");
 		expect(run.stderr).not.toMatch(/^\s+at /m);
 	}, 40_000);
+});
+
+describe("the interactive mode in client mode", () => {
+	test("asks about the client's own project, where its resources come from, not the session's directory", () => {
+		// The package-update check runs git in a project's installed packages, and /trust saves a
+		// decision for a directory: in client mode the session's directory is the session's, so these
+		// read the runtime's cwd, which plain pi rebuilds for each session's.
+		const source = readFileSync(join(root, "src", "modes", "interactive", "interactive-mode.ts"), "utf8");
+		const body = (name: string) => {
+			const start = source.search(new RegExp(`\\tprivate (async )?${name}\\(`));
+			expect(start, name).toBeGreaterThan(0);
+			return source.slice(start, source.indexOf("\n\t}\n", start));
+		};
+		for (const name of [
+			"checkForPackageUpdates",
+			"renderProjectTrustWarningIfNeeded",
+			"maybeSaveImplicitProjectTrustAfterReload",
+			"showTrustSelector",
+		]) {
+			expect(body(name), name).toContain("this.runtimeHost.services.cwd");
+			expect(body(name), name).not.toContain("sessionManager.getCwd()");
+		}
+	});
 });

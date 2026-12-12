@@ -1423,7 +1423,7 @@ export class InteractiveMode {
 
 		try {
 			const packageManager = new DefaultPackageManager({
-				cwd: this.sessionManager.getCwd(),
+				cwd: this.runtimeHost.services.cwd,
 				agentDir: getAgentDir(),
 				settingsManager: this.settingsManager,
 			});
@@ -4515,7 +4515,10 @@ export class InteractiveMode {
 	}
 
 	private renderProjectTrustWarningIfNeeded(): void {
-		if (this.settingsManager.isProjectTrusted() || !hasTrustRequiringProjectResources(this.sessionManager.getCwd())) {
+		if (
+			this.settingsManager.isProjectTrusted() ||
+			!hasTrustRequiringProjectResources(this.runtimeHost.services.cwd)
+		) {
 			return;
 		}
 
@@ -5617,7 +5620,7 @@ export class InteractiveMode {
 	}
 
 	private maybeSaveImplicitProjectTrustAfterReload(): boolean {
-		const cwd = this.sessionManager.getCwd();
+		const cwd = this.runtimeHost.services.cwd;
 		if (this.autoTrustOnReloadCwd !== cwd) {
 			return false;
 		}
@@ -5643,7 +5646,7 @@ export class InteractiveMode {
 	}
 
 	private showTrustSelector(): void {
-		const cwd = this.sessionManager.getCwd();
+		const cwd = this.runtimeHost.services.cwd;
 		const trustStore = new ProjectTrustStore(this.runtimeHost.services.agentDir);
 		const savedDecision = trustStore.getEntry(cwd);
 		this.showSelector((done) => {
