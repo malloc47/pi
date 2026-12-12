@@ -69,7 +69,7 @@ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/tru
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
-import { connectRemote, RemoteAgentSession } from "./modes/client/remote-session.ts";
+import { ClientModeError, connectRemote, RemoteAgentSession } from "./modes/client/remote-session.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
@@ -604,6 +604,16 @@ export interface MainOptions {
 	extensionFactories?: InlineExtension[];
 }
 
+/** A client that can't start on its session ends with one plain line, not a stack trace. */
+function exitOnClientError(error: unknown): never {
+	const message =
+		error instanceof ClientModeError
+			? error.message
+			: `Client mode couldn't open the session: ${error instanceof Error ? error.message : String(error)}.`;
+	console.error(chalk.red(message));
+	process.exit(1);
+}
+
 export async function main(cliArgs: string[], options?: MainOptions) {
 	resetTimings();
 	// First, before anything reads the agent dir, and before subcommands are recognized so the flag works with them.
@@ -752,7 +762,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	// Client mode: the session runs elsewhere; this process mirrors it.
 	const remote =
 		parsed.client || parsed.clientSocket
-			? await connectRemote({ command: parsed.client, socket: parsed.clientSocket }, cwd)
+			? await connectRemote({ command: parsed.client, socket: parsed.clientSocket }, cwd).catch(exitOnClientError)
 			: undefined;
 	let sessionManager =
 		remote?.sessionManager ?? (await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager));
@@ -1056,7 +1066,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
 		announcePackageInstalls = false;
-		const host = remote ? await RemoteAgentSession.attach(remote, runtime) : runtime;
+		const host = remote ? await RemoteAgentSession.attach(remote, runtime).catch(exitOnClientError) : runtime;
 		const interactiveMode = new InteractiveMode(host, {
 			migratedProviders,
 			startupDiagnostics,

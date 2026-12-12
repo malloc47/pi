@@ -45,16 +45,48 @@ export interface RemoteTarget {
 	sessionManager: SessionManager;
 }
 
-/** Connects to the session and makes the (empty) session manager the local runtime will mirror into. */
+/**
+ * Connects to the session and makes the (empty) session manager the local runtime will mirror into.
+ * A session that can't be reached, ends before it answers, or refuses fails with one plain line.
+ */
 export async function connectRemote(
 	options: { command?: string; socket?: string },
 	cwd: string,
 ): Promise<RemoteTarget> {
-	const connection = options.socket
-		? await RpcConnection.socket(options.socket)
-		: RpcConnection.spawn(options.command!, cwd);
-	const state = await connection.request<RpcSessionState>({ type: "get_state" });
-	return { connection, sessionManager: SessionManager.inMemory(cwd, { id: state.sessionId }) };
+	let connection: RpcConnection | undefined;
+	try {
+		connection = options.socket
+			? await RpcConnection.socket(options.socket)
+			: RpcConnection.spawn(options.command!, cwd);
+		const state = await connection.request<RpcSessionState>({ type: "get_state" });
+		return { connection, sessionManager: SessionManager.inMemory(cwd, { id: state.sessionId }) };
+	} catch (error) {
+		await connection?.dispose().catch(() => {});
+		throw new ClientModeError(startFailure(options, error));
+	}
+}
+
+/** A client that couldn't start on its session; its message is meant to be shown as it is, alone. */
+export class ClientModeError extends Error {
+	override name = "ClientModeError";
+}
+
+const SOCKET_ERRORS: Record<string, string> = {
+	ENOENT: "there's no socket there",
+	ECONNREFUSED: "nothing is listening there",
+	EACCES: "permission to connect was denied",
+	ENOTSOCK: "that isn't a socket",
+};
+
+/** What a failure to start says: where the client looked, and what came back. */
+function startFailure(options: { command?: string; socket?: string }, error: unknown): string {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	if (options.socket) {
+		const why = (code && SOCKET_ERRORS[code]) ?? (error instanceof Error ? error.message : String(error));
+		return `Client mode couldn't open the session at ${options.socket}: ${why}.`;
+	}
+	const why = error instanceof Error ? error.message : String(error);
+	return `Client mode couldn't open the session \`${options.command}\` runs: ${why}.`;
 }
 
 /** The session events a client extension hears, as it would in the session: they only observe. */

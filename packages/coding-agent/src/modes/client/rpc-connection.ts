@@ -34,12 +34,19 @@ export class RpcConnection {
 	private readonly output: Writable;
 	private readonly end: () => Promise<void>;
 
-	private constructor(output: Writable, input: Readable, end: () => Promise<void>) {
+	/**
+	 * `closesWithInput` is false where something else says why the connection ended (a child's exit).
+	 * Then a write that fails (EPIPE, from a child that has gone) waits a moment for that reason.
+	 */
+	private constructor(output: Writable, input: Readable, end: () => Promise<void>, closesWithInput = true) {
 		this.output = output;
 		this.end = end;
 		attachJsonlLineReader(input, (line) => this.dispatch(line));
-		input.on("close", () => this.close(new Error("the session's connection closed")));
-		output.on("error", (error) => this.close(error));
+		if (closesWithInput) input.on("close", () => this.close(new Error("the session's connection closed")));
+		output.on("error", (error) => {
+			if (closesWithInput) this.close(error);
+			else setTimeout(() => this.close(error), 1000).unref();
+		});
 	}
 
 	/** Runs `command` with a shell and speaks RPC on its stdin and stdout; its stderr is passed through. */
@@ -51,10 +58,12 @@ export class RpcConnection {
 			child.stdin.end();
 			await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
 		};
-		const connection = new RpcConnection(child.stdin, child.stdout, end);
-		child.on("exit", (code, signal) =>
+		const connection = new RpcConnection(child.stdin, child.stdout, end, false);
+		// "close" comes once the child has exited and its output has been read, so the code is known.
+		child.on("close", (code, signal) =>
 			connection.close(new Error(`the session exited (${signal ?? `code ${code}`})`)),
 		);
+		child.on("error", (error) => connection.close(error));
 		return connection;
 	}
 
