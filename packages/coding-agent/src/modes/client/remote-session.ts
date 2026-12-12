@@ -8,12 +8,16 @@
  *   (remote_ui_request), so an extension's client half can draw a custom component for it.
  * What's the client's own (settings, themes, keybindings, the client's extensions with their
  * renderers, commands, and widgets) comes from a local AgentSession that never runs the agent, on
- * the mirror's session manager.
+ * the mirror's session manager. What's the session's (its directory, context files, skills,
+ * prompts, and commands, and its tree) is the session's, read over RPC: the client lists and
+ * completes them, and what acts on them runs there.
  */
 
+import { dirname } from "node:path";
 import type { AgentMessage, AgentState, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
+	contentText,
 	type ImageContent,
 	type Model,
 	parseStreamingJson,
@@ -32,9 +36,13 @@ import type {
 	SessionStats,
 } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
-import type { ExtensionUIContext } from "../../core/extensions/index.ts";
+import type { ExtensionRunner, ExtensionUIContext, ResolvedCommand } from "../../core/extensions/index.ts";
+import { expandPromptTemplate, type PromptTemplate } from "../../core/prompt-templates.ts";
+import type { ResourceLoader } from "../../core/resource-loader.ts";
 import { type SessionEntry, SessionManager } from "../../core/session-manager.ts";
-import type { RpcExtensionUIRequest, RpcSessionState } from "../rpc/rpc-types.ts";
+import type { Skill } from "../../core/skills.ts";
+import { BUILTIN_SLASH_COMMANDS, type SlashCommandInfo } from "../../core/slash-commands.ts";
+import type { RpcContextFiles, RpcExtensionUIRequest, RpcSessionState, RpcSlashCommand } from "../rpc/rpc-types.ts";
 import { RpcConnection } from "./rpc-connection.ts";
 
 type Rec = Record<string, any>;
@@ -47,6 +55,8 @@ export interface RemoteTarget {
 
 /**
  * Connects to the session and makes the (empty) session manager the local runtime will mirror into.
+ * It's made in this process's `cwd`, so the client's own resources load from here, never from the
+ * session's directory; it takes the session's directory once the runtime is built (`attach`).
  * A session that can't be reached, ends before it answers, or refuses fails with one plain line.
  */
 export async function connectRemote(
@@ -102,6 +112,23 @@ const OBSERVED = new Set([
 
 const notCarried = (what: string) => new Error(`${what} isn't carried to the session in client mode`);
 
+/**
+ * What client mode refuses, and why, said where the principal asked for it. The interactive mode's
+ * selectors for these work on files in this process, which in a client aren't the session's.
+ */
+const REFUSED = {
+	resume:
+		"/resume isn't carried in client mode: its list, and its rename and delete, are files on this side, not the session's. Start a client on the session you want.",
+	import:
+		"/import isn't carried in client mode: the file is on this side, and the client sends the session no files. Import it in the session's own pi.",
+	setup: "Client mode can't run a new session's setup or callback here: the new session is the session's.",
+} as const;
+
+/** The text of a user message, as the session's fork selector shows it. */
+function messageText(content: unknown): string {
+	return typeof content === "string" ? content : contentText(content as never, "");
+}
+
 export class RemoteAgentSession {
 	private state_!: RpcSessionState;
 	private steering: readonly string[] = [];
@@ -109,7 +136,12 @@ export class RemoteAgentSession {
 	private retry = 0;
 	private stats: SessionStats | undefined;
 	private levels: ThinkingLevel[] = [];
+	/** The session's commands (its extensions', templates, and skills, from get_commands), and their names. */
+	private commands: RpcSlashCommand[] = [];
 	private sessionCommands = new Set<string>();
+	/** Where the session's context came from (get_context_files): paths only. */
+	private context: RpcContextFiles = { contextFiles: [], appendSystemPromptSources: [] };
+	private runnerView: { target: ExtensionRunner; view: ExtensionRunner } | undefined;
 	/** The assistant message being streamed, rebuilt from deltas, and each tool call's partial JSON. */
 	private streaming: AssistantMessage | undefined;
 	private partialJson = new Map<number, string>();
@@ -148,9 +180,19 @@ export class RemoteAgentSession {
 			),
 		]);
 		remote.state_ = state;
-		// The local session's own bookkeeping (its model and thinking entries) is replaced by the session's.
-		remote.sessionManager.mirrorEntries(snapshot.entries, { replace: true, leafId: snapshot.leafId });
+		// The local session's own bookkeeping (its model and thinking entries) is replaced by the
+		// session's, and the mirror takes the session's id and directory.
+		remote.sessionManager.mirrorEntries(snapshot.entries, {
+			replace: true,
+			leafId: snapshot.leafId,
+			session: { id: state.sessionId, cwd: state.cwd },
+		});
 		remote.lastEntryId = snapshot.entries.at(-1)?.id;
+		// The mirror writes nothing of its own: a label set in /tree is the session's, sent there.
+		remote.sessionManager.appendLabelChange = (targetId, label) => {
+			void remote.setLabel(targetId, label);
+			return targetId;
+		};
 		await remote.refresh();
 		connection.listen({
 			event: (event) => {
@@ -275,16 +317,31 @@ export class RemoteAgentSession {
 		return () => this.listeners.delete(listener);
 	}
 
-	/** Stats, thinking levels, and the session's commands, which RPC answers but doesn't announce. */
+	/**
+	 * Stats, thinking levels, the session's commands, and where its context came from, which RPC
+	 * answers but doesn't announce. A session or relay that doesn't answer the last two (an older pi,
+	 * a relay that doesn't carry them) leaves them empty: the client never lists its own instead.
+	 */
 	private async refresh(): Promise<void> {
-		const [stats, levels, commands] = await Promise.all([
+		const optional = <T>(command: Rec, fallback: T) => this.connection.request<T>(command).catch(() => fallback);
+		const [stats, levels, commands, context] = await Promise.all([
 			this.connection.request<SessionStats>({ type: "get_session_stats" }),
 			this.connection.request<{ levels: ThinkingLevel[] }>({ type: "get_available_thinking_levels" }),
-			this.connection.request<{ commands: Array<{ name: string }> }>({ type: "get_commands" }),
+			optional<{ commands: RpcSlashCommand[] }>({ type: "get_commands" }, { commands: [] }),
+			optional<RpcContextFiles>({ type: "get_context_files" }, { contextFiles: [], appendSystemPromptSources: [] }),
 		]);
 		this.stats = stats;
 		this.levels = levels.levels;
+		this.commands = commands.commands;
 		this.sessionCommands = new Set(commands.commands.map((command) => command.name));
+		this.context = context;
+	}
+
+	/** Runs `step` in turn with the events, so a catch-up after a command doesn't race theirs. */
+	private inTurn(step: () => Promise<void>): Promise<void> {
+		const turn = this.chain.then(step);
+		this.chain = turn.catch((error) => this.report(error));
+		return turn;
 	}
 
 	/** Takes the entries the session appended since the last look; RPC announces only some. */
@@ -432,20 +489,33 @@ export class RemoteAgentSession {
 	// What the principal does, forwarded
 	// ---------------------------------------------------------------------------------------------
 
+	/** The name of the command `text` invokes (`/name args`), if it's one. */
+	private commandName(text: string): string | undefined {
+		return /^\/(\S+)/.exec(text)?.[1];
+	}
+
+	/**
+	 * The command split: a command the session has runs in the session, even when the client has
+	 * one by that name too. Otherwise a client's command runs in the client. A prompt template only
+	 * the client has is expanded here, and its text goes to the session.
+	 */
+	private forSession(text: string): string {
+		const name = this.commandName(text);
+		if (!name || this.sessionCommands.has(name)) return text;
+		const template = this.local.promptTemplates.find((candidate) => candidate.name === name);
+		return template ? expandPromptTemplate(text, [template]) : text;
+	}
+	private isClientCommand(text: string): boolean {
+		const name = this.commandName(text);
+		return !!name && !this.sessionCommands.has(name) && !!this.local.extensionRunner.getCommand(name);
+	}
+
 	async prompt(text: string, options: PromptOptions = {}): Promise<void> {
-		// A command only the client has (an extension's client half) runs here; every other input,
-		// the session's commands included, is the session's.
-		const command = /^\/(\S+)/.exec(text)?.[1];
-		const clientCommand = this.local.extensionRunner
-			.getRegisteredCommands()
-			.some((c) => c.invocationName === command);
-		if (command && clientCommand && !this.sessionCommands.has(command)) {
-			return this.local.prompt(text, options);
-		}
+		if (this.isClientCommand(text)) return this.local.prompt(text, options);
 		const settled = new Promise<void>((resolve) => this.settledWaiters.push(resolve));
 		const { disposition } = await this.connection.request<{ disposition: PromptDisposition }>({
 			type: "prompt",
-			message: text,
+			message: this.forSession(text),
 			images: options.images,
 			streamingBehavior: options.streamingBehavior,
 		});
@@ -454,10 +524,10 @@ export class RemoteAgentSession {
 		if (disposition === "started") await settled;
 	}
 	async steer(text: string, images?: ImageContent[]) {
-		return (await this.connection.request({ type: "steer", message: text, images })).disposition;
+		return (await this.connection.request({ type: "steer", message: this.forSession(text), images })).disposition;
 	}
 	async followUp(text: string, images?: ImageContent[]) {
-		return (await this.connection.request({ type: "follow_up", message: text, images })).disposition;
+		return (await this.connection.request({ type: "follow_up", message: this.forSession(text), images })).disposition;
 	}
 	async abort(): Promise<void> {
 		await this.connection.request({ type: "abort" });
@@ -473,13 +543,19 @@ export class RemoteAgentSession {
 	async compact(customInstructions?: string) {
 		return this.connection.request({ type: "compact", customInstructions });
 	}
+	/** Cancels the compaction alone; a session that has no abort_compaction (an older pi) gets abort. */
 	abortCompaction(): void {
-		void this.abort().catch(() => {});
+		void this.connection
+			.request({ type: "abort_compaction" })
+			.catch(() => this.abort())
+			.catch(() => {});
 	}
 	abortRetry(): void {
 		void this.connection.request({ type: "abort_retry" }).catch(() => {});
 	}
-	abortBranchSummary(): void {}
+	abortBranchSummary(): void {
+		void this.connection.request({ type: "abort_branch_summary" }).catch((error) => this.report(error));
+	}
 	async setModel(model: Model<any>): Promise<void> {
 		this.state_.model = await this.connection.request({
 			type: "set_model",
@@ -541,20 +617,74 @@ export class RemoteAgentSession {
 	abortBash(): void {
 		void this.connection.request({ type: "abort_bash" }).catch(() => {});
 	}
-	async navigateTree(): Promise<never> {
-		throw notCarried("/tree");
+
+	// ---------------------------------------------------------------------------------------------
+	// The session's tree, worked on in the session
+	// ---------------------------------------------------------------------------------------------
+
+	/**
+	 * /tree's move: the session moves its leaf (and writes the branch's summary, if asked), and the
+	 * mirror catches up before the interactive mode draws the branch again.
+	 */
+	async navigateTree(
+		targetId: string,
+		options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},
+	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean }> {
+		const result = await this.connection.request<{ editorText?: string; cancelled: boolean; aborted?: boolean }>({
+			type: "navigate_tree",
+			targetId,
+			...options,
+		});
+		if (!result.cancelled && !result.aborted) await this.inTurn(() => this.catchUp());
+		return result;
 	}
-	getUserMessagesForForking(): never {
-		throw notCarried("/fork");
+	/** A label, set or cleared in the session (/tree's label editor, pi.setLabel). */
+	private async setLabel(entryId: string, label: string | undefined): Promise<void> {
+		try {
+			await this.connection.request({ type: "set_label", entryId, ...(label === undefined ? {} : { label }) });
+			await this.inTurn(() => this.catchUp());
+		} catch (error) {
+			this.report(error);
+		}
 	}
-	async reload(): Promise<never> {
-		throw notCarried("/reload");
+	/** /fork's choices: the user messages the mirror holds, as the session lists them. */
+	getUserMessagesForForking(): Array<{ entryId: string; text: string }> {
+		return this.sessionManager.getEntries().flatMap((entry) => {
+			if (entry.type !== "message" || entry.message.role !== "user") return [];
+			const text = messageText(entry.message.content);
+			return text ? [{ entryId: entry.id, text }] : [];
+		});
 	}
-	async exportToHtml(): Promise<never> {
-		throw notCarried("/export");
+	/**
+	 * /reload: the client's own half (its settings, keybindings, extensions, and themes) reloads here,
+	 * and the session's (its extensions, skills, prompts, and context files) in the session. A session
+	 * or relay that won't reload is said so; the client's half has reloaded anyway.
+	 */
+	async reload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void> {
+		await this.local.reload({
+			beforeSessionStart: async () => {
+				// The reload built the client's extensions a new runner; their actions go to the session again.
+				this.routeExtensionActions();
+				await options?.beforeSessionStart?.();
+			},
+		});
+		try {
+			await this.connection.request({ type: "reload" });
+		} catch (error) {
+			this.ui?.notify(
+				`The session didn't reload: ${error instanceof Error ? error.message : String(error)}`,
+				"warning",
+			);
+		}
+		await this.refresh();
 	}
-	async exportToJsonl(): Promise<never> {
-		throw notCarried("/export");
+	/** /export to HTML is written where the session runs, with its system prompt, tools, and renderers. */
+	async exportToHtml(outputPath?: string): Promise<string> {
+		return (await this.connection.request<{ path: string }>({ type: "export_html", outputPath })).path;
+	}
+	/** /export to a .jsonl path is written here, from the mirror: the session's branch as it stands. */
+	exportToJsonl(outputPath?: string): string {
+		return this.local.exportToJsonl(outputPath);
 	}
 
 	// ---------------------------------------------------------------------------------------------
@@ -564,17 +694,97 @@ export class RemoteAgentSession {
 	get settingsManager() {
 		return this.local.settingsManager;
 	}
-	get resourceLoader() {
-		return this.local.resourceLoader;
+	/**
+	 * The client's resource loader, but for what's the session's: its context files, skills, and
+	 * prompts, which the startup lists and the editor completes. Its extensions and themes are this
+	 * process's own, which is what's loaded here.
+	 */
+	get resourceLoader(): ResourceLoader {
+		const local = () => this.local.resourceLoader;
+		return {
+			getExtensions: () => local().getExtensions(),
+			getThemes: () => local().getThemes(),
+			getSystemPrompt: () => local().getSystemPrompt(),
+			getAppendSystemPrompt: () => local().getAppendSystemPrompt(),
+			extendResources: (paths) => local().extendResources(paths),
+			reload: (options) => local().reload(options),
+			getSkills: () => ({ skills: this.sessionSkills(), diagnostics: [] }),
+			getPrompts: () => ({ prompts: this.promptTemplates, diagnostics: local().getPrompts().diagnostics }),
+			getAgentsFiles: () => ({
+				agentsFiles: this.context.contextFiles.map((file) => ({ path: file.path, content: "" })),
+			}),
+			getSystemPromptSource: () => this.context.systemPromptSource,
+			getAppendSystemPromptSources: () => this.context.appendSystemPromptSources,
+		};
 	}
 	get modelRuntime() {
 		return this.local.modelRuntime;
 	}
-	get extensionRunner() {
-		return this.local.extensionRunner;
+	/**
+	 * The client's extension runner, with the session's extension commands added to what it lists, so
+	 * the editor completes them and the interactive mode treats them as commands (run at once, not
+	 * queued). Running one sends it to the session (`prompt`).
+	 */
+	get extensionRunner(): ExtensionRunner {
+		const target = this.local.extensionRunner;
+		if (this.runnerView?.target !== target) {
+			const extra = () => this.sessionOnlyCommands(target);
+			const view = new Proxy(target, {
+				get(runner, property) {
+					if (property === "getRegisteredCommands") return () => [...runner.getRegisteredCommands(), ...extra()];
+					if (property === "getCommand")
+						return (name: string) =>
+							runner.getCommand(name) ?? extra().find((command) => command.invocationName === name);
+					const value = Reflect.get(runner, property, runner);
+					return typeof value === "function" ? value.bind(runner) : value;
+				},
+			});
+			this.runnerView = { target, view };
+		}
+		return this.runnerView.view;
 	}
-	get promptTemplates() {
-		return this.local.promptTemplates;
+	/** The session's extension commands the client doesn't have, as the client's runner lists commands. */
+	private sessionOnlyCommands(runner: ExtensionRunner): ResolvedCommand[] {
+		const builtIn = new Set(BUILTIN_SLASH_COMMANDS.map((command) => command.name));
+		return this.commands
+			.filter(
+				(command) =>
+					command.source === "extension" && !builtIn.has(command.name) && !runner.getCommand(command.name),
+			)
+			.map((command) => ({
+				name: command.name,
+				invocationName: command.name,
+				description: command.description,
+				sourceInfo: command.sourceInfo,
+				handler: (args: string) => this.prompt(args ? `/${command.name} ${args}` : `/${command.name}`),
+			}));
+	}
+	/** The session's prompt templates, then the client's own that the session doesn't have. */
+	get promptTemplates(): PromptTemplate[] {
+		const session: PromptTemplate[] = this.commands
+			.filter((command) => command.source === "prompt")
+			.map((command) => ({
+				name: command.name,
+				description: command.description ?? "",
+				content: "",
+				sourceInfo: command.sourceInfo,
+				filePath: command.sourceInfo.path,
+			}));
+		const names = new Set(session.map((template) => template.name));
+		return [...session, ...this.local.promptTemplates.filter((template) => !names.has(template.name))];
+	}
+	/** The session's skills, from its `skill:` commands. */
+	private sessionSkills(): Skill[] {
+		return this.commands
+			.filter((command) => command.source === "skill" && command.name.startsWith("skill:"))
+			.map((command) => ({
+				name: command.name.slice("skill:".length),
+				description: command.description ?? "",
+				filePath: command.sourceInfo.path,
+				baseDir: command.sourceInfo.baseDir ?? dirname(command.sourceInfo.path),
+				sourceInfo: command.sourceInfo,
+				disableModelInvocation: false,
+			}));
 	}
 	get scopedModels() {
 		return this.local.scopedModels;
@@ -621,13 +831,24 @@ export class RemoteAgentSession {
 				appendUsage: refuse("pi.appendUsage"),
 				setSessionName: (name) => this.setSessionName(name),
 				getSessionName: () => this.sessionName,
-				setLabel: refuse("pi.setLabel"),
+				setLabel: (entryId, label) => void this.setLabel(entryId, label),
 				getActiveTools: () => this.local.getActiveToolNames(),
 				getAllTools: () => this.local.getAllTools(),
 				getSettings: () => this.local.settingsManager.getSettings(),
 				setActiveTools: refuse("pi.setActiveTools"),
 				refreshTools: () => {},
-				getCommands: () => [],
+				getCommands: (): SlashCommandInfo[] => [
+					...this.commands,
+					...runner
+						.getRegisteredCommands()
+						.filter((command) => !this.sessionCommands.has(command.invocationName))
+						.map((command) => ({
+							name: command.invocationName,
+							description: command.description,
+							source: "extension" as const,
+							sourceInfo: command.sourceInfo,
+						})),
+				],
 				setModel: async (model) => {
 					await this.setModel(model);
 					return true;
@@ -764,31 +985,77 @@ export class RemoteAgentSession {
 				return local.takeUnreportedDiagnostics();
 			},
 			/** /new: the session starts a new transcript, and the client takes it up. */
-			async newSession() {
-				const result = await remote.connection.request<{ cancelled: boolean }>({ type: "new_session" });
-				if (!result.cancelled) {
-					remote.state_ = await remote.connection.request({ type: "get_state" });
-					remote.lastEntryId = undefined;
-					remote.sessionManager.mirrorEntries([], { replace: true });
-					await remote.catchUp();
-					await remote.refresh();
-					await rebind?.(remote as unknown as AgentSession);
-				}
-				return result;
+			async newSession(options?: { parentSession?: string; setup?: unknown; withSession?: unknown }) {
+				if (options?.setup || options?.withSession) return remote.refused(REFUSED.setup);
+				return remote.replaced(rebind, {
+					type: "new_session",
+					...(options?.parentSession ? { parentSession: options.parentSession } : {}),
+				});
 			},
+			/** /resume, or an extension's switch: the path would be this side's, so it's refused. */
 			async switchSession() {
-				throw notCarried("/resume");
+				return remote.refused(REFUSED.resume);
 			},
-			async fork() {
-				throw notCarried("/fork");
+			/**
+			 * /fork and /clone: the session forks (or clones its leaf) into a new session file, and the
+			 * client takes it up.
+			 */
+			async fork(entryId: string, options?: { position?: "before" | "at"; withSession?: unknown }) {
+				if (options?.withSession) return remote.refused(REFUSED.setup);
+				const atLeaf = options?.position === "at" && entryId === remote.sessionManager.getLeafId();
+				const result = await remote.replaced<{ cancelled: boolean; text?: string }>(
+					rebind,
+					atLeaf
+						? { type: "clone" }
+						: { type: "fork", entryId, ...(options?.position ? { position: options.position } : {}) },
+				);
+				return { cancelled: result.cancelled, selectedText: result.text };
 			},
 			async importFromJsonl() {
-				throw notCarried("/import");
+				return remote.refused(REFUSED.import);
 			},
 			async dispose() {
 				await remote.connection.dispose();
 				await local.dispose();
 			},
 		} as unknown as AgentSessionRuntime;
+	}
+
+	/**
+	 * A command that gives the session another transcript (new_session, fork, clone): once the
+	 * session has it, the mirror takes it up, its id and directory included, and the interactive mode
+	 * draws it. A session or relay that refuses it is said so, and nothing changes: the interactive
+	 * mode treats a runtime's throw as fatal, so this never throws.
+	 */
+	private async replaced<T extends { cancelled: boolean }>(
+		rebind: ((session: AgentSession) => Promise<void>) | undefined,
+		command: Rec,
+	): Promise<T> {
+		let result: T;
+		try {
+			result = await this.connection.request<T>(command);
+		} catch (error) {
+			return this.refused(error instanceof Error ? error.message : String(error)) as T;
+		}
+		if (result.cancelled) return result;
+		await this.inTurn(async () => {
+			this.state_ = await this.connection.request<RpcSessionState>({ type: "get_state" });
+			this.lastEntryId = undefined;
+			this.sessionManager.mirrorEntries([], {
+				replace: true,
+				leafId: null,
+				session: { id: this.state_.sessionId, cwd: this.state_.cwd },
+			});
+			await this.catchUp();
+		});
+		await this.refresh();
+		await rebind?.(this as unknown as AgentSession);
+		return result;
+	}
+
+	/** Says why something wasn't done, where the principal asked for it, and reports it cancelled. */
+	private refused(why: string): { cancelled: true } {
+		this.ui?.notify(why, "error");
+		return { cancelled: true };
 	}
 }
