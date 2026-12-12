@@ -167,6 +167,7 @@ Response:
   "command": "get_state",
   "success": true,
   "data": {
+    "cwd": "/path/to/project",
     "model": {...},
     "thinkingLevel": "medium",
     "isStreaming": false,
@@ -183,7 +184,7 @@ Response:
 }
 ```
 
-The `model` field is a full [Model](#model-object) object, or omitted when no model is selected. The `sessionName` field is the display name set via `set_session_name`, or omitted if not set.
+The `cwd` field is the session's working directory, where its tools run and its context files were found. The `model` field is a full [Model](#model-object) object, or omitted when no model is selected. The `sessionName` field is the display name set via `set_session_name`, or omitted if not set.
 
 ### get_messages
 
@@ -403,6 +404,19 @@ Response:
 
 `estimatedTokensAfter` is a heuristic estimate over the rebuilt message context immediately after compaction, not a provider-exact token count. `usage` reports the LLM call or calls that generated the summary and may be omitted by custom compaction handlers.
 
+### abort_compaction
+
+Cancel a compaction in progress, manual or automatic.
+
+```json
+{"type": "abort_compaction"}
+```
+
+Response:
+```json
+{"type": "response", "command": "abort_compaction", "success": true}
+```
+
 ### set_auto_compaction
 
 Enable or disable automatic compaction when context is nearly full.
@@ -615,6 +629,12 @@ Create a new fork from a previous user message on the active branch. Can be canc
 {"type": "fork", "entryId": "abc123"}
 ```
 
+`position` is `"before"` (the default: the new session ends just before the entry) or `"at"` (it ends with the entry, as `clone` does at the leaf):
+
+```json
+{"type": "fork", "entryId": "abc123", "position": "at"}
+```
+
 Response:
 ```json
 {
@@ -744,6 +764,54 @@ Response:
 }
 ```
 
+### navigate_tree
+
+Move the session's leaf to another entry in the same session file, as `/tree` does, optionally summarizing the branch it leaves. Can be canceled by a `session_before_tree` extension event handler. Fails while the agent is streaming or compacting.
+
+```json
+{"type": "navigate_tree", "targetId": "abc123"}
+```
+
+With a summary of the branch left behind:
+```json
+{"type": "navigate_tree", "targetId": "abc123", "summarize": true, "customInstructions": "Focus on the decisions"}
+```
+
+`replaceInstructions: true` makes `customInstructions` replace the summary prompt rather than add to it, and `label` labels the summary entry.
+
+Response:
+```json
+{"type": "response", "command": "navigate_tree", "success": true, "data": {"editorText": "The selected prompt...", "cancelled": false}}
+```
+
+`editorText` is the selected user message's text when the leaf moved to its parent, for the editor. `aborted` is `true` when `abort_branch_summary` stopped the summary, and the leaf didn't move.
+
+### abort_branch_summary
+
+Stop the branch summary a `navigate_tree` is waiting on.
+
+```json
+{"type": "abort_branch_summary"}
+```
+
+Response:
+```json
+{"type": "response", "command": "abort_branch_summary", "success": true}
+```
+
+### set_label
+
+Label an entry, or clear its label when `label` is omitted, as `/tree`'s label editor and `pi.setLabel()` do.
+
+```json
+{"type": "set_label", "entryId": "abc123", "label": "before the refactor"}
+```
+
+Response:
+```json
+{"type": "response", "command": "set_label", "success": true}
+```
+
 ### get_last_assistant_text
 
 Get the text content of the last assistant message. Messages without text from an aborted or failed turn, or that only call tools, are skipped.
@@ -832,6 +900,44 @@ Each command has:
   - `baseDir`: Package base directory, when applicable
 
 **Note**: Built-in TUI commands (`/settings`, `/hotkeys`, etc.) are not included. They are handled only in interactive mode and would not execute if sent via `prompt`.
+
+## Resources
+
+### get_context_files
+
+Get where the session's system prompt and context files came from: paths only, never their content.
+
+```json
+{"type": "get_context_files"}
+```
+
+Response:
+```json
+{
+  "type": "response",
+  "command": "get_context_files",
+  "success": true,
+  "data": {
+    "contextFiles": [{"path": "/path/to/project/AGENTS.md"}],
+    "appendSystemPromptSources": []
+  }
+}
+```
+
+`systemPromptSource` is present when a file replaced the default system prompt.
+
+### reload
+
+Reload the session's settings, extensions, skills, prompts, themes, and context files, as `/reload` does. Fails while the agent is streaming or compacting.
+
+```json
+{"type": "reload"}
+```
+
+Response:
+```json
+{"type": "response", "command": "reload", "success": true}
+```
 
 ## Model object
 

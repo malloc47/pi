@@ -45,6 +45,7 @@ export type RpcCommand =
 
 	// Compaction
 	| { id?: string; type: "compact"; customInstructions?: string }
+	| { id?: string; type: "abort_compaction" }
 	| { id?: string; type: "set_auto_compaction"; enabled: boolean }
 
 	// Retry
@@ -59,11 +60,22 @@ export type RpcCommand =
 	| { id?: string; type: "get_session_stats" }
 	| { id?: string; type: "export_html"; outputPath?: string }
 	| { id?: string; type: "switch_session"; sessionPath: string }
-	| { id?: string; type: "fork"; entryId: string }
+	| { id?: string; type: "fork"; entryId: string; position?: "before" | "at" }
 	| { id?: string; type: "clone" }
 	| { id?: string; type: "get_fork_messages" }
 	| { id?: string; type: "get_entries"; since?: string }
 	| { id?: string; type: "get_tree" }
+	| {
+			id?: string;
+			type: "navigate_tree";
+			targetId: string;
+			summarize?: boolean;
+			customInstructions?: string;
+			replaceInstructions?: boolean;
+			label?: string;
+	  }
+	| { id?: string; type: "abort_branch_summary" }
+	| { id?: string; type: "set_label"; entryId: string; label?: string }
 	| { id?: string; type: "get_last_assistant_text" }
 	| { id?: string; type: "set_session_name"; name: string }
 
@@ -71,7 +83,11 @@ export type RpcCommand =
 	| { id?: string; type: "get_messages" }
 
 	// Commands (available for invocation via prompt)
-	| { id?: string; type: "get_commands" };
+	| { id?: string; type: "get_commands" }
+
+	// Resources
+	| { id?: string; type: "get_context_files" }
+	| { id?: string; type: "reload" };
 
 // ============================================================================
 // RPC Slash Command (for get_commands response)
@@ -90,10 +106,26 @@ export interface RpcSlashCommand {
 }
 
 // ============================================================================
+// RPC Context Files (for get_context_files response)
+// ============================================================================
+
+/** Where the session's system prompt and context files came from: paths only, never their content. */
+export interface RpcContextFiles {
+	/** AGENTS.md and the like, in the order they're added to the system prompt. */
+	contextFiles: Array<{ path: string }>;
+	/** A file that replaced the default system prompt, if one did. */
+	systemPromptSource?: { path: string };
+	/** Files appended to the system prompt. */
+	appendSystemPromptSources: Array<{ path: string }>;
+}
+
+// ============================================================================
 // RPC State
 // ============================================================================
 
 export interface RpcSessionState {
+	/** The session's working directory: where its tools run and its context files were found. */
+	cwd: string;
 	model?: Model<any>;
 	thinkingLevel: ThinkingLevel;
 	isStreaming: boolean;
@@ -183,6 +215,7 @@ export type RpcResponse =
 
 	// Compaction
 	| { id?: string; type: "response"; command: "compact"; success: true; data: CompactionResult }
+	| { id?: string; type: "response"; command: "abort_compaction"; success: true }
 	| { id?: string; type: "response"; command: "set_auto_compaction"; success: true }
 
 	// Retry
@@ -223,6 +256,15 @@ export type RpcResponse =
 	| {
 			id?: string;
 			type: "response";
+			command: "navigate_tree";
+			success: true;
+			data: { editorText?: string; cancelled: boolean; aborted?: boolean };
+	  }
+	| { id?: string; type: "response"; command: "abort_branch_summary"; success: true }
+	| { id?: string; type: "response"; command: "set_label"; success: true }
+	| {
+			id?: string;
+			type: "response";
 			command: "get_last_assistant_text";
 			success: true;
 			data: { text: string | null };
@@ -240,6 +282,10 @@ export type RpcResponse =
 			success: true;
 			data: { commands: RpcSlashCommand[] };
 	  }
+
+	// Resources
+	| { id?: string; type: "response"; command: "get_context_files"; success: true; data: RpcContextFiles }
+	| { id?: string; type: "response"; command: "reload"; success: true }
 
 	// Error response (any command can fail)
 	| { id?: string; type: "response"; command: string; success: false; error: string };

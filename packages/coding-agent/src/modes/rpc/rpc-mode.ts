@@ -470,6 +470,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "get_state": {
 				const state: RpcSessionState = {
+					cwd: session.sessionManager.getCwd(),
 					model: session.model,
 					thinkingLevel: session.thinkingLevel,
 					isStreaming: session.isStreaming,
@@ -558,6 +559,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "compact", result);
 			}
 
+			case "abort_compaction": {
+				session.abortCompaction();
+				return success(id, "abort_compaction");
+			}
+
 			case "set_auto_compaction": {
 				session.setAutoCompactionEnabled(command.enabled);
 				return success(id, "set_auto_compaction");
@@ -629,7 +635,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "fork": {
-				const result = await runtimeHost.fork(command.entryId);
+				const result = await runtimeHost.fork(
+					command.entryId,
+					command.position ? { position: command.position } : undefined,
+				);
 				return success(id, "fork", { text: result.selectedText, cancelled: result.cancelled });
 			}
 
@@ -663,6 +672,30 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			case "get_tree": {
 				const sessionManager = session.sessionManager;
 				return success(id, "get_tree", { tree: sessionManager.getTree(), leafId: sessionManager.getLeafId() });
+			}
+
+			case "navigate_tree": {
+				const result = await session.navigateTree(command.targetId, {
+					summarize: command.summarize,
+					customInstructions: command.customInstructions,
+					replaceInstructions: command.replaceInstructions,
+					label: command.label,
+				});
+				return success(id, "navigate_tree", {
+					editorText: result.editorText,
+					cancelled: result.cancelled,
+					aborted: result.aborted,
+				});
+			}
+
+			case "abort_branch_summary": {
+				session.abortBranchSummary();
+				return success(id, "abort_branch_summary");
+			}
+
+			case "set_label": {
+				session.sessionManager.appendLabelChange(command.entryId, command.label);
+				return success(id, "set_label");
 			}
 
 			case "get_last_assistant_text": {
@@ -722,6 +755,27 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 
 				return success(id, "get_commands", { commands });
+			}
+
+			// =================================================================
+			// Resources
+			// =================================================================
+
+			case "get_context_files": {
+				const loader = session.resourceLoader;
+				const systemPromptSource = loader.getSystemPromptSource();
+				return success(id, "get_context_files", {
+					contextFiles: loader.getAgentsFiles().agentsFiles.map((file) => ({ path: file.path })),
+					...(systemPromptSource ? { systemPromptSource: { path: systemPromptSource.path } } : {}),
+					appendSystemPromptSources: loader
+						.getAppendSystemPromptSources()
+						.map((source) => ({ path: source.path })),
+				});
+			}
+
+			case "reload": {
+				await session.reload();
+				return success(id, "reload");
 			}
 
 			default: {
