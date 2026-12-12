@@ -1,0 +1,431 @@
+/**
+ * Client mode against a session in another process: a real `pi --mode rpc` child (its model the
+ * client-mode example's scripted one), with its own directory, context file, skill, prompt template,
+ * and extension commands, and a client whose local session has commands and a template of its own.
+ * Covers the session tree, the command split, the client's identity, and how a client that can't
+ * start ends. A small scripted RPC peer stands in where a real session can't show what was sent.
+ */
+
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import type { AgentSession } from "../src/core/agent-session.ts";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import type { PromptTemplate } from "../src/core/prompt-templates.ts";
+import type { SessionEntry } from "../src/core/session-manager.ts";
+import { ClientModeError, connectRemote, RemoteAgentSession } from "../src/modes/client/remote-session.ts";
+import { createHarness, createTestUiContext, type Harness } from "./suite/harness.ts";
+import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
+
+type Rec = Record<string, any>;
+
+const root = resolve(__dirname, "..");
+const cliPath = join(root, "src", "cli.ts");
+// --import takes a module specifier, not a filesystem path.
+const resolverUrl = pathToFileURL(join(root, "src", "experimental", "source-resolver.ts")).href;
+const fauxModel = join(root, "examples", "client-mode", "faux-model.ts");
+const q = (word: string) => `'${word.replaceAll("'", "'\\''")}'`;
+
+const scratch = mkdtempSync(join(tmpdir(), "pi-client-mode-"));
+const projectDir = join(scratch, "project");
+const clientDir = join(scratch, "client");
+const agentDir = join(scratch, "agent");
+const sessionsDir = join(scratch, "sessions");
+for (const dir of [projectDir, clientDir, agentDir, sessionsDir, join(scratch, "skills", "lint")]) {
+	mkdirSync(dir, { recursive: true });
+}
+writeFileSync(join(projectDir, "AGENTS.md"), "The session's own context.\n");
+writeFileSync(join(clientDir, "AGENTS.md"), "The client's own context, which the client never lists.\n");
+writeFileSync(
+	join(scratch, "skills", "lint", "SKILL.md"),
+	"---\nname: lint\ndescription: Lint the project\n---\nRun the linter.\n",
+);
+writeFileSync(join(scratch, "review.md"), "---\ndescription: Review the change\n---\nReview this change carefully.\n");
+// The session's half: a command both halves have, and one only the session has.
+writeFileSync(
+	join(scratch, "session-ext.ts"),
+	`export default function (pi) {
+	pi.registerCommand("deploy", { description: "Deploy (the session's)", handler: async (args) => pi.setSessionName("deployed " + args) });
+	pi.registerCommand("audit", { description: "Audit (the session's)", handler: async (args, ctx) => ctx.ui.notify("audited " + args, "info") });
+}
+`,
+);
+
+/** The session: pi in RPC mode in its own directory, on the scripted model. */
+const sessionCommand = [
+	`cd ${q(projectDir)} &&`,
+	`exec env PI_CODING_AGENT_DIR=${q(agentDir)} PI_OFFLINE=1`,
+	q(process.execPath),
+	"--import",
+	q(resolverUrl),
+	q(cliPath),
+	"--mode rpc",
+	`-e ${q(fauxModel)}`,
+	`-e ${q(join(scratch, "session-ext.ts"))}`,
+	`--skill ${q(join(scratch, "skills", "lint"))}`,
+	`--prompt-template ${q(join(scratch, "review.md"))}`,
+	"--model faux/faux-1",
+	`--session-dir ${q(sessionsDir)}`,
+].join(" ");
+
+/** What the client's own half did: its commands' runs, its notices, and the interactive mode's redraws. */
+const client = { ran: [] as string[], notices: [] as string[], rebinds: 0 };
+
+/** The client's local session, as main.ts builds one: the user's commands and a template of its own. */
+async function localRuntime(sessionManager: Harness["sessionManager"]): Promise<{
+	runtime: AgentSessionRuntime;
+	harness: Harness;
+}> {
+	const extensionsResult = await createTestExtensionsResult(
+		[
+			{
+				name: "client-half",
+				factory: (pi) => {
+					pi.registerCommand("deploy", {
+						description: "Deploy (the client's)",
+						handler: async () => void client.ran.push("deploy"),
+					});
+					pi.registerCommand("palette", {
+						description: "The client's own",
+						handler: async (args) => void client.ran.push(`palette ${args}`),
+					});
+				},
+			},
+		],
+		clientDir,
+	);
+	const standup: PromptTemplate = {
+		name: "standup",
+		description: "The client's own template",
+		content: "Summarize yesterday for the standup.",
+		sourceInfo: { path: join(clientDir, "standup.md"), source: "local", scope: "user", origin: "top-level" },
+		filePath: join(clientDir, "standup.md"),
+	};
+	const loader = createTestResourceLoader({ extensionsResult });
+	const harness = await createHarness({
+		sessionManager,
+		resourceLoader: { ...loader, getPrompts: () => ({ prompts: [standup], diagnostics: [] }) },
+	});
+	const runtime = {
+		session: harness.session,
+		services: {},
+		cwd: clientDir,
+		diagnostics: [],
+		takeUnreportedDiagnostics: () => [],
+		dispose: async () => harness.cleanup(),
+	} as unknown as AgentSessionRuntime;
+	return { runtime, harness };
+}
+
+/** Attaches a client to `target` and binds its extensions, as the interactive mode does. */
+async function attachClient(target: Awaited<ReturnType<typeof connectRemote>>) {
+	const { runtime } = await localRuntime(target.sessionManager);
+	const host = await RemoteAgentSession.attach(target, runtime);
+	host.setRebindSession(async () => void client.rebinds++);
+	const session = host.session as unknown as RemoteAgentSession & AgentSession;
+	await session.bindExtensions({
+		uiContext: createTestUiContext({ notify: (message) => void client.notices.push(message) }),
+	});
+	return { host, session };
+}
+
+/** Waits for `check` to hold, for up to `ms`. */
+async function until(check: () => boolean, ms = 10_000): Promise<void> {
+	const end = Date.now() + ms;
+	while (!check()) {
+		if (Date.now() > end) throw new Error("timed out");
+		await new Promise((done) => setTimeout(done, 25));
+	}
+}
+
+const userEntries = (entries: SessionEntry[]) =>
+	entries.filter(
+		(entry): entry is Extract<SessionEntry, { type: "message" }> =>
+			entry.type === "message" && entry.message.role === "user",
+	);
+const textOf = (entry: Extract<SessionEntry, { type: "message" }>) => {
+	const content = (entry.message as { content?: unknown }).content;
+	return typeof content === "string"
+		? content
+		: (content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join("");
+};
+
+/** A scripted RPC peer on a Unix socket: it records what it's sent, and answers as `answer` says. */
+async function scriptedPeer(answer: (command: Rec) => { data?: unknown; error?: string } | undefined) {
+	const path = join(scratch, `peer-${Math.random().toString(36).slice(2)}.sock`);
+	const received: Rec[] = [];
+	const server: Server = createServer((socket) => {
+		let buffer = "";
+		socket.on("data", (chunk) => {
+			buffer += chunk.toString();
+			for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+				const command = JSON.parse(buffer.slice(0, index));
+				buffer = buffer.slice(index + 1);
+				received.push(command);
+				const reply = answer(command);
+				if (!reply) continue;
+				const response = reply.error
+					? { type: "response", id: command.id, command: command.type, success: false, error: reply.error }
+					: { type: "response", id: command.id, command: command.type, success: true, data: reply.data };
+				socket.write(`${JSON.stringify(response)}\n`);
+			}
+		});
+	});
+	await new Promise<void>((done) => server.listen(path, done));
+	return { path, received, close: () => new Promise<void>((done) => server.close(() => done())) };
+}
+
+/** What a scripted peer answers for the reads a client makes when it attaches. */
+function attachReads(command: Rec): { data?: unknown } | undefined {
+	switch (command.type) {
+		case "get_state":
+			return {
+				data: {
+					cwd: "/srv/elsewhere",
+					sessionId: "scripted",
+					thinkingLevel: "off",
+					isStreaming: false,
+					isCompacting: false,
+					steeringMode: "all",
+					followUpMode: "all",
+					autoCompactionEnabled: true,
+					messageCount: 0,
+					pendingMessageCount: 0,
+				},
+			};
+		case "get_entries":
+			return { data: { entries: [], leafId: null } };
+		case "get_session_stats":
+			return { data: { tokens: {}, cost: 0 } };
+		case "get_available_thinking_levels":
+			return { data: { levels: [] } };
+		case "get_commands":
+			return { data: { commands: [] } };
+		case "get_context_files":
+			return { data: { contextFiles: [], appendSystemPromptSources: [] } };
+	}
+	return undefined;
+}
+
+afterAll(() => {
+	rmSync(scratch, { recursive: true, force: true });
+});
+
+describe("client mode on a session in another process", () => {
+	let host: AgentSessionRuntime;
+	let session: RemoteAgentSession & AgentSession;
+	/** RPC straight to the session, past the mirror, to see what the session itself holds. */
+	let rpc: <T = any>(command: Rec) => Promise<T>;
+
+	beforeAll(async () => {
+		const target = await connectRemote({ command: sessionCommand }, clientDir);
+		({ host, session } = await attachClient(target));
+		rpc = (command) => target.connection.request(command);
+	}, 60_000);
+
+	afterAll(async () => {
+		await host?.dispose();
+	});
+
+	test("the client names the session's directory and id, and lists the session's context, not its own", async () => {
+		const state = await rpc({ type: "get_state" });
+		expect(state.cwd).toBe(realpathSync(projectDir));
+		expect(session.sessionManager.getCwd()).toBe(realpathSync(projectDir));
+		expect(session.sessionManager.getSessionId()).toBe(state.sessionId);
+		// Still no file of the mirror's own: nothing could resume it outside the session.
+		expect(session.sessionManager.getSessionFile()).toBeUndefined();
+
+		const context = await rpc({ type: "get_context_files" });
+		expect(context.contextFiles).toEqual([{ path: join(realpathSync(projectDir), "AGENTS.md") }]);
+		const loader = session.resourceLoader;
+		expect(loader.getAgentsFiles().agentsFiles.map((file) => file.path)).toEqual([
+			join(realpathSync(projectDir), "AGENTS.md"),
+		]);
+		const lint = loader.getSkills().skills.find((skill) => skill.name === "lint");
+		expect(lint?.filePath).toBe(join(scratch, "skills", "lint", "SKILL.md"));
+		// The session's template, then the client's own, which the session doesn't have.
+		const templates = session.promptTemplates.map((template) => template.name);
+		expect(templates).toEqual(expect.arrayContaining(["review", "standup"]));
+		expect(templates.indexOf("review")).toBeLessThan(templates.indexOf("standup"));
+		// What's loaded here is the client's own.
+		expect(loader.getExtensions().extensions.map((extension) => extension.path)).toEqual(["<inline:client-half>"]);
+	}, 30_000);
+
+	test("the session's commands complete in the client; one both halves have runs in the session, one only the client has runs here", async () => {
+		const names = session.extensionRunner.getRegisteredCommands().map((command) => command.invocationName);
+		expect(names.filter((name) => name === "deploy")).toHaveLength(1);
+		expect(names).toEqual(expect.arrayContaining(["deploy", "palette", "audit"]));
+		expect(session.extensionRunner.getCommand("audit")?.description).toBe("Audit (the session's)");
+
+		await session.prompt("/deploy now");
+		await until(() => session.sessionName === "deployed now");
+		expect(client.ran).not.toContain("deploy");
+
+		await session.prompt("/audit the books");
+		await until(() => client.notices.includes("audited the books"));
+
+		await session.prompt("/palette blue");
+		expect(client.ran).toEqual(["palette blue"]);
+
+		// The client's own template is expanded here, and its text is what the session gets.
+		await session.prompt("/standup");
+		const last = userEntries(session.sessionManager.getEntries()).at(-1)!;
+		expect(textOf(last)).toBe("Summarize yesterday for the standup.");
+	}, 60_000);
+
+	test("/tree moves the session's leaf, and a label set in the client is the session's", async () => {
+		await session.prompt("first");
+		await session.prompt("second");
+		const users = userEntries(session.sessionManager.getEntries());
+		const first = users.find((entry) => textOf(entry) === "first")!;
+		const second = users.find((entry) => textOf(entry) === "second")!;
+		expect(session.getUserMessagesForForking().map((message) => message.text)).toEqual(
+			expect.arrayContaining(["first", "second"]),
+		);
+
+		session.sessionManager.appendLabelChange(second.id, "kept");
+		await until(() => session.sessionManager.getLabel(second.id) === "kept");
+		const tree = await rpc<{ tree: Array<{ entry: SessionEntry; label?: string; children: unknown[] }> }>({
+			type: "get_tree",
+		});
+		const labelled = JSON.stringify(tree.tree).includes('"label":"kept"');
+		expect(labelled).toBe(true);
+
+		const result = await session.navigateTree(second.id, { summarize: false });
+		expect(result).toMatchObject({ cancelled: false, editorText: "second" });
+		const { leafId } = await rpc<{ leafId: string | null }>({ type: "get_entries" });
+		expect(leafId).toBe(second.parentId);
+		expect(session.sessionManager.getLeafId()).toBe(second.parentId);
+		expect(first.id).toBeDefined();
+	}, 60_000);
+
+	test("/fork and /clone fork the session, and the client takes up the new one", async () => {
+		const before = session.sessionId;
+		const first = userEntries(session.sessionManager.getEntries()).find((entry) => textOf(entry) === "first")!;
+		const rebinds = client.rebinds;
+
+		const forked = await host.fork(first.id);
+		expect(forked).toEqual({ cancelled: false, selectedText: "first" });
+		const state = await rpc({ type: "get_state" });
+		expect(state.sessionId).not.toBe(before);
+		expect(session.sessionId).toBe(state.sessionId);
+		expect(session.sessionManager.getSessionId()).toBe(state.sessionId);
+		expect(userEntries(session.sessionManager.getBranch()).map(textOf)).not.toContain("first");
+		expect(client.rebinds).toBe(rebinds + 1);
+
+		await session.prompt("third");
+		const cloned = await host.fork(session.sessionManager.getLeafId()!, { position: "at" });
+		expect(cloned.cancelled).toBe(false);
+		const clone = await rpc({ type: "get_state" });
+		expect(clone.sessionId).not.toBe(state.sessionId);
+		expect(session.sessionManager.getSessionId()).toBe(clone.sessionId);
+		expect(userEntries(session.sessionManager.getBranch()).map(textOf)).toContain("third");
+	}, 60_000);
+
+	test("/export writes a .jsonl of the session's branch here, and HTML where the session runs", async () => {
+		const jsonl = join(clientDir, "export.jsonl");
+		expect(session.exportToJsonl(jsonl)).toBe(jsonl);
+		const [header, ...entries] = readFileSync(jsonl, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		expect(header).toMatchObject({ type: "session", id: session.sessionId, cwd: realpathSync(projectDir) });
+		expect(entries.map((entry) => entry.id)).toEqual(session.sessionManager.getBranch().map((entry) => entry.id));
+
+		const html = await session.exportToHtml(join(projectDir, "export.html"));
+		expect(html).toBe(join(projectDir, "export.html"));
+		expect(existsSync(html)).toBe(true);
+	}, 30_000);
+
+	test("what client mode can't carry is refused in plain words, and nothing is fatal", async () => {
+		client.notices.length = 0;
+		expect(await host.switchSession(join(sessionsDir, "other.jsonl"))).toEqual({ cancelled: true });
+		expect(await host.importFromJsonl(join(clientDir, "export.jsonl"))).toEqual({ cancelled: true });
+		expect(await host.newSession({ setup: async () => {} })).toEqual({ cancelled: true });
+		expect(client.notices).toEqual([
+			expect.stringMatching(/^\/resume isn't carried in client mode: /),
+			expect.stringMatching(/^\/import isn't carried in client mode: /),
+			expect.stringMatching(/^Client mode can't run a new session's setup/),
+		]);
+	}, 30_000);
+
+	test("/reload reloads the client's half and the session's", async () => {
+		client.notices.length = 0;
+		await session.reload();
+		expect(client.notices).toEqual([]);
+		expect(session.extensionRunner.getCommand("audit")).toBeDefined();
+		await session.prompt("/palette after reload");
+		expect(client.ran).toContain("palette after reload");
+	}, 60_000);
+
+	test("the session answers abort_compaction", async () => {
+		await expect(rpc({ type: "abort_compaction" })).resolves.toBeUndefined();
+	}, 30_000);
+});
+
+describe("client mode on a scripted peer", () => {
+	test("compaction is cancelled alone, and a session without abort_compaction gets abort", async () => {
+		for (const refuses of [false, true]) {
+			const peer = await scriptedPeer((command) =>
+				command.type === "abort_compaction" && refuses
+					? { error: "Unknown command: abort_compaction" }
+					: (attachReads(command) ?? { data: undefined }),
+			);
+			const { host, session } = await attachClient(await connectRemote({ socket: peer.path }, clientDir));
+			// The scripted session's directory is its own, wherever this process is.
+			expect(session.sessionManager.getCwd()).toBe("/srv/elsewhere");
+			session.abortCompaction();
+			await until(() => peer.received.some((command) => command.type === (refuses ? "abort" : "abort_compaction")));
+			expect(peer.received.some((command) => command.type === "abort")).toBe(refuses);
+			await host.dispose();
+			await peer.close();
+		}
+	}, 30_000);
+
+	test("a relay that refuses /new is said so, and the client carries on", async () => {
+		const peer = await scriptedPeer(
+			(command) =>
+				attachReads(command) ??
+				(command.type === "new_session" ? { error: "the relay doesn't carry new_session records" } : undefined),
+		);
+		const { host } = await attachClient(await connectRemote({ socket: peer.path }, clientDir));
+		client.notices.length = 0;
+		expect(await host.newSession()).toEqual({ cancelled: true });
+		expect(client.notices).toEqual(["the relay doesn't carry new_session records"]);
+		await host.dispose();
+		await peer.close();
+	}, 30_000);
+});
+
+describe("a client that can't start", () => {
+	test("says where it looked and what came back, in one plain line", async () => {
+		const missing = join(scratch, "nothing.sock");
+		await expect(connectRemote({ socket: missing }, clientDir)).rejects.toThrow(
+			new ClientModeError(`Client mode couldn't open the session at ${missing}: there's no socket there.`),
+		);
+		await expect(connectRemote({ command: "exit 3" }, clientDir)).rejects.toThrow(
+			"Client mode couldn't open the session `exit 3` runs: the session exited (code 3).",
+		);
+		const refusing = await scriptedPeer(() => ({ error: "the relay won't open that session to a client" }));
+		await expect(connectRemote({ socket: refusing.path }, clientDir)).rejects.toThrow(
+			`Client mode couldn't open the session at ${refusing.path}: the relay won't open that session to a client.`,
+		);
+		await refusing.close();
+	}, 30_000);
+
+	test("pi --client ends with that line and exit 1, not a stack trace", () => {
+		const run = spawnSync(process.execPath, ["--import", resolverUrl, cliPath, "--client", "exit 3"], {
+			cwd: clientDir,
+			env: { ...process.env, PI_CODING_AGENT_DIR: join(scratch, "client-agent"), PI_OFFLINE: "1" },
+			encoding: "utf8",
+			timeout: 30_000,
+		});
+		expect(run.status).toBe(1);
+		expect(run.stderr).toContain("Client mode couldn't open the session `exit 3` runs: the session exited (code 3).");
+		expect(run.stderr).not.toMatch(/^\s+at /m);
+	}, 40_000);
+});
