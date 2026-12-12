@@ -1156,18 +1156,30 @@ export class SessionManager {
 
 	/**
 	 * Client mode: take entries from a session another process holds. With `replace` they replace
-	 * every entry but the header; otherwise those not held yet are appended. Nothing is written to a
-	 * file: the session's own process keeps its transcript.
+	 * every entry but the header; otherwise those not held yet are appended. `leafId` is the other
+	 * session's leaf (`null` before its first entry). With `session`, the mirror takes that session's
+	 * id and working directory, so what reads them (the footer, the tree, an export) names the
+	 * session rather than this process. Nothing is written to a file: the session's own process keeps
+	 * its transcript.
 	 */
-	mirrorEntries(entries: SessionEntry[], options: { replace?: boolean; leafId?: string | null } = {}): void {
-		const header = this.fileEntries.find((entry) => entry.type === "session");
+	mirrorEntries(
+		entries: SessionEntry[],
+		options: { replace?: boolean; leafId?: string | null; session?: { id: string; cwd?: string } } = {},
+	): void {
+		let header = this.fileEntries.find((entry) => entry.type === "session") as SessionHeader | undefined;
+		if (options.session) {
+			this.sessionId = options.session.id;
+			if (options.session.cwd) this.cwd = resolvePath(options.session.cwd);
+			if (header) header = { ...header, id: this.sessionId, cwd: this.cwd };
+		}
 		const kept = options.replace
 			? []
 			: (this.fileEntries.filter((entry) => entry.type !== "session") as SessionEntry[]);
 		const held = new Set(kept.map((entry) => entry.id));
 		this.fileEntries = [...(header ? [header] : []), ...kept, ...entries.filter((entry) => !held.has(entry.id))];
 		this._buildIndex();
-		if (options.leafId && this.byId.has(options.leafId)) this.leafId = options.leafId;
+		if (options.leafId === null) this.leafId = null;
+		else if (options.leafId && this.byId.has(options.leafId)) this.leafId = options.leafId;
 	}
 
 	isPersisted(): boolean {
