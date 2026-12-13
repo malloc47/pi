@@ -74,10 +74,11 @@ const sessionCommand = [
 	`--session-dir ${q(sessionsDir)}`,
 ].join(" ");
 
-/** What the client's own half did: its commands' runs, the input it heard, its notices, and the interactive mode's redraws. */
+/** What the client's own half did: its commands' runs, the input it heard, the run starts it heard, its notices, and the interactive mode's redraws. */
 const client = {
 	ran: [] as string[],
 	inputs: [] as Array<{ text: string; source: string }>,
+	starts: 0,
 	notices: [] as string[],
 	rebinds: 0,
 };
@@ -108,6 +109,7 @@ async function localRuntime(sessionManager: Harness["sessionManager"]): Promise<
 						if (event.text.startsWith("drop:")) return { action: "handled" };
 						return { action: "continue" };
 					});
+					pi.on("agent_start", () => void client.starts++);
 				},
 			},
 		],
@@ -136,8 +138,11 @@ async function localRuntime(sessionManager: Harness["sessionManager"]): Promise<
 	return { runtime, harness };
 }
 
-/** Attaches a client to `target` and binds its extensions, as the interactive mode does. */
-async function attachClient(target: Awaited<ReturnType<typeof connectRemote>>) {
+/**
+ * Attaches a client to `target`, binds its extensions, and subscribes to its events, as the
+ * interactive mode does (`subscribe: false` leaves the last to the test). Returns what it heard.
+ */
+async function attachClient(target: Awaited<ReturnType<typeof connectRemote>>, o: { subscribe?: boolean } = {}) {
 	const { runtime } = await localRuntime(target.sessionManager);
 	const host = await RemoteAgentSession.attach(target, runtime);
 	host.setRebindSession(async () => void client.rebinds++);
@@ -145,7 +150,9 @@ async function attachClient(target: Awaited<ReturnType<typeof connectRemote>>) {
 	await session.bindExtensions({
 		uiContext: createTestUiContext({ notify: (message) => void client.notices.push(message) }),
 	});
-	return { host, session };
+	const events: Rec[] = [];
+	if (o.subscribe !== false) session.subscribe((event) => void events.push(event));
+	return { host, session, events };
 }
 
 /** Waits for `check` to hold, for up to `ms`. */
@@ -169,8 +176,14 @@ const textOf = (entry: Extract<SessionEntry, { type: "message" }>) => {
 		: (content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join("");
 };
 
-/** A scripted RPC peer on a Unix socket: it records what it's sent, and answers as `answer` says. */
-async function scriptedPeer(answer: (command: Rec) => { data?: unknown; error?: string } | undefined) {
+/**
+ * A scripted RPC peer on a Unix socket: it records what it's sent, and answers as `answer` says,
+ * then writes what `after` gives for that command (records a relay sends after its answer).
+ */
+async function scriptedPeer(
+	answer: (command: Rec) => { data?: unknown; error?: string } | undefined,
+	after: (command: Rec) => Rec[] = () => [],
+) {
 	const path = join(scratch, `peer-${Math.random().toString(36).slice(2)}.sock`);
 	const received: Rec[] = [];
 	const server: Server = createServer((socket) => {
@@ -187,6 +200,7 @@ async function scriptedPeer(answer: (command: Rec) => { data?: unknown; error?: 
 					? { type: "response", id: command.id, command: command.type, success: false, error: reply.error }
 					: { type: "response", id: command.id, command: command.type, success: true, data: reply.data };
 				socket.write(`${JSON.stringify(response)}\n`);
+				for (const record of after(command)) socket.write(`${JSON.stringify(record)}\n`);
 			}
 		});
 	});
@@ -417,6 +431,64 @@ describe("client mode on a session in another process", () => {
 });
 
 describe("client mode on a scripted peer", () => {
+	test("a client that joins mid-run is told what's in flight once it has subscribed, after the entries it drew: the working indicator, a running tool's progress, the message being streamed", async () => {
+		const partial = {
+			role: "assistant",
+			content: [{ type: "text", text: "half a reply" }],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } },
+			stopReason: "stop",
+			timestamp: 0,
+		};
+		// What a relay sends a client that joins mid-run, right after its first whole get_entries.
+		const inFlight = [
+			{ type: "agent_start" },
+			{ type: "turn_start" },
+			{ type: "tool_execution_start", toolCallId: "call-1", toolName: "bash", args: { command: "make" } },
+			{
+				type: "tool_execution_update",
+				toolCallId: "call-1",
+				toolName: "bash",
+				args: { command: "make" },
+				partialResult: { content: [{ type: "text", text: "building 3 of 9" }] },
+			},
+			{ type: "message_start", message: partial },
+		];
+		const peer = await scriptedPeer(
+			(command) => {
+				const reads = attachReads(command);
+				if (command.type === "get_state" && reads) return { data: { ...(reads.data as Rec), isStreaming: true } };
+				return reads;
+			},
+			(command) => (command.type === "get_entries" && command.since === undefined ? inFlight : []),
+		);
+		client.starts = 0;
+		const { host, session, events } = await attachClient(await connectRemote({ socket: peer.path }, clientDir), {
+			subscribe: false,
+		});
+		// Arrived before anyone subscribed: kept for the first subscriber, not told to no one.
+		await new Promise((done) => setTimeout(done, 200));
+		expect(session.isStreaming).toBe(true);
+		session.subscribe((event) => void events.push(event));
+		// Not within subscribe's own task, where the interactive mode draws the snapshot.
+		expect(events).toEqual([]);
+		await until(() => events.length === 4);
+		expect(events.map((event) => event.type)).toEqual([
+			"turn_start",
+			"tool_execution_start",
+			"tool_execution_update",
+			"message_start",
+		]);
+		expect(events[2].partialResult.content[0].text).toBe("building 3 of 9");
+		expect(events[3].message.content[0].text).toBe("half a reply");
+		// The run's start, whose entries the snapshot drew, reaches the client's extensions alone.
+		await until(() => client.starts === 1);
+		await host.dispose();
+		await peer.close();
+	}, 30_000);
+
 	test("compaction is cancelled alone, and a session without abort_compaction gets abort", async () => {
 		for (const refuses of [false, true]) {
 			const peer = await scriptedPeer((command) =>

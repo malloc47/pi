@@ -2,7 +2,10 @@
  * Client mode: pi's interactive mode on a session that runs in another process, such as inside a
  * sandbox. RemoteAgentSession stands where InteractiveMode expects an AgentSession:
  * - it mirrors the session's state (get_state), entries (get_entries), and events, rebuilding the
- *   streamed assistant message from RPC's deltas;
+ *   streamed assistant message from RPC's deltas. It follows the events once the interactive mode
+ *   has subscribed and drawn the snapshot, so what comes after the snapshot (a relay's replay of
+ *   what's in flight for a client that joins mid-run: a running tool's progress, the message being
+ *   streamed, the working indicator) reaches it, in order, after the entries it follows;
  * - it forwards what the principal does (prompt, steer, abort, model and thinking changes), the
  *   client's extensions hearing what's typed first (the input event), as they would in the session;
  * - it draws the session's dialogs, offering each to the client's extensions first
@@ -154,6 +157,10 @@ export class RemoteAgentSession {
 	private lastEntryId: string | undefined;
 	private settledWaiters: Array<() => void> = [];
 	private bashChunk: ((chunk: string) => void) | undefined;
+	/** Starts following the session's events, which wait in the connection until the first subscriber has drawn. */
+	private follow: (() => void) | undefined;
+	/** Whether a run was going when the client attached (a relay's replay of it starts with its agent_start). */
+	private midRun = false;
 	private readonly dialogs = new Map<string, AbortController>();
 	/** Dialogs that come before the TUI has bound (a late client's waiting ones) wait for it. */
 	private bound!: () => void;
@@ -181,6 +188,7 @@ export class RemoteAgentSession {
 			),
 		]);
 		remote.state_ = state;
+		remote.midRun = state.isStreaming;
 		// The local session's own bookkeeping (its model and thinking entries) is replaced by the
 		// session's, and the mirror takes the session's id and directory.
 		remote.sessionManager.mirrorEntries(snapshot.entries, {
@@ -195,13 +203,17 @@ export class RemoteAgentSession {
 			return targetId;
 		};
 		await remote.refresh();
-		connection.listen({
-			event: (event) => {
-				remote.chain = remote.chain.then(() => remote.apply(event)).catch((error) => remote.report(error));
-			},
-			uiRequest: (request) => void remote.dialog(request).catch((error) => remote.report(error)),
-			close: (error) => remote.ui?.notify(`Client mode: ${error.message}`, "error"),
-		});
+		// The events after the snapshot wait in the connection until the interactive mode has drawn
+		// the snapshot (subscribe): applied before, they'd move the mirror under that drawing, and be
+		// told to no one, so a late client wouldn't see what was in flight until it next changed.
+		remote.follow = () =>
+			connection.listen({
+				event: (event) => {
+					remote.chain = remote.chain.then(() => remote.apply(event)).catch((error) => remote.report(error));
+				},
+				uiRequest: (request) => void remote.dialog(request).catch((error) => remote.report(error)),
+				close: (error) => remote.ui?.notify(`Client mode: ${error.message}`, "error"),
+			});
 		return remote.runtime(local);
 	}
 
@@ -315,6 +327,13 @@ export class RemoteAgentSession {
 
 	subscribe(listener: AgentSessionEventListener): () => void {
 		this.listeners.add(listener);
+		// The interactive mode subscribes, then draws the session's entries before its task ends: the
+		// events follow from the next task, after that drawing.
+		const follow = this.follow;
+		if (follow) {
+			this.follow = undefined;
+			setImmediate(follow);
+		}
 		return () => this.listeners.delete(listener);
 	}
 
@@ -405,7 +424,8 @@ export class RemoteAgentSession {
 				}
 				break;
 			case "message_update":
-				// A client that joined mid-message sees it whole at its end.
+				// A client that joined mid-message with no message_start for it (a session that replays
+				// nothing of what's in flight) sees it whole at its end.
 				if (!this.streaming) return;
 				this.applyDelta(this.streaming, record.assistantMessageEvent);
 				this.streaming.usage = record.usage ?? this.streaming.usage;
@@ -436,6 +456,15 @@ export class RemoteAgentSession {
 	}
 
 	private emit(event: AgentSessionEvent): void {
+		// The run going when the client attached had its entries and waiting tools drawn from the
+		// snapshot, so its agent_start (a relay's replay) goes to the client's extensions alone: the
+		// interactive mode would clear those tools' rows with it, and their progress would find none.
+		if (this.midRun && event.type === "agent_start") {
+			this.midRun = false;
+			void this.local.extensionRunner.emit(event as never);
+			return;
+		}
+		if (event.type === "agent_end" || event.type === "agent_settled") this.midRun = false;
 		for (const listener of this.listeners) listener(event);
 		if (OBSERVED.has(event.type)) void this.local.extensionRunner.emit(event as never);
 	}
