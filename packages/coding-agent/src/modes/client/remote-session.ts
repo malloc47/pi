@@ -3,7 +3,8 @@
  * sandbox. RemoteAgentSession stands where InteractiveMode expects an AgentSession:
  * - it mirrors the session's state (get_state), entries (get_entries), and events, rebuilding the
  *   streamed assistant message from RPC's deltas;
- * - it forwards what the principal does (prompt, steer, abort, model and thinking changes);
+ * - it forwards what the principal does (prompt, steer, abort, model and thinking changes), the
+ *   client's extensions hearing what's typed first (the input event), as they would in the session;
  * - it draws the session's dialogs, offering each to the client's extensions first
  *   (remote_ui_request), so an extension's client half can draw a custom component for it.
  * What's the client's own (settings, themes, keybindings, the client's extensions with their
@@ -36,7 +37,7 @@ import type {
 	SessionStats,
 } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
-import type { ExtensionRunner, ExtensionUIContext, ResolvedCommand } from "../../core/extensions/index.ts";
+import type { ExtensionRunner, ExtensionUIContext, InputSource, ResolvedCommand } from "../../core/extensions/index.ts";
 import { expandPromptTemplate, type PromptTemplate } from "../../core/prompt-templates.ts";
 import type { ResourceLoader } from "../../core/resource-loader.ts";
 import { type SessionEntry, SessionManager } from "../../core/session-manager.ts";
@@ -510,24 +511,69 @@ export class RemoteAgentSession {
 		return !!name && !this.sessionCommands.has(name) && !!this.local.extensionRunner.getCommand(name);
 	}
 
+	/** Whether `name` is one of the session's extension commands, which runs before any input handler, as in pi. */
+	private isSessionExtensionCommand(name: string | undefined): boolean {
+		return !!name && this.commands.some((command) => command.source === "extension" && command.name === name);
+	}
+
+	/**
+	 * The client's extensions hear the principal's input before it's sent, as they would in the
+	 * session's own process, so a client half can route or rewrite what's typed: what no extension
+	 * command takes goes through their `input` handlers (a template only the client has expanded
+	 * first, as the session can't). One that handles it sends nothing; what they transform it into
+	 * is what's sent. The session's own handlers hear it there, as RPC's input.
+	 */
+	private async clientInput(
+		text: string,
+		images: ImageContent[] | undefined,
+		source: InputSource,
+		streamingBehavior: "steer" | "followUp" | undefined,
+	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
+		const runner = this.local.extensionRunner;
+		if (this.isSessionExtensionCommand(this.commandName(text)) || !runner.hasHandlers("input"))
+			return { text, images };
+		const result = await runner.emitInput(text, images, source, this.isStreaming ? streamingBehavior : undefined);
+		if (result.action === "handled") return undefined;
+		if (result.action === "transform") return { text: result.text, images: result.images ?? images };
+		return { text, images };
+	}
+
 	async prompt(text: string, options: PromptOptions = {}): Promise<void> {
 		if (this.isClientCommand(text)) return this.local.prompt(text, options);
+		const input = await this.clientInput(
+			this.forSession(text),
+			options.images,
+			options.source ?? "interactive",
+			options.streamingBehavior,
+		);
+		if (!input) {
+			options.preflightResult?.("handled");
+			return;
+		}
 		const settled = new Promise<void>((resolve) => this.settledWaiters.push(resolve));
 		const { disposition } = await this.connection.request<{ disposition: PromptDisposition }>({
 			type: "prompt",
-			message: this.forSession(text),
-			images: options.images,
+			message: input.text,
+			images: input.images,
 			streamingBehavior: options.streamingBehavior,
 		});
 		options.preflightResult?.(disposition);
-		// As in the session, a prompt that started a run returns once the run has settled.
+		// As in the session, a prompt that started a run returns once the run has settled. One the
+		// session handled (a command, or an input handler there) may have written entries that no
+		// event announces, so the mirror catches up before it returns.
 		if (disposition === "started") await settled;
+		else if (disposition === "handled") await this.inTurn(() => this.catchUp());
 	}
 	async steer(text: string, images?: ImageContent[]) {
-		return (await this.connection.request({ type: "steer", message: this.forSession(text), images })).disposition;
+		const input = await this.clientInput(this.forSession(text), images, "interactive", "steer");
+		if (!input) return "handled";
+		return (await this.connection.request({ type: "steer", message: input.text, images: input.images })).disposition;
 	}
 	async followUp(text: string, images?: ImageContent[]) {
-		return (await this.connection.request({ type: "follow_up", message: this.forSession(text), images })).disposition;
+		const input = await this.clientInput(this.forSession(text), images, "interactive", "followUp");
+		if (!input) return "handled";
+		return (await this.connection.request({ type: "follow_up", message: input.text, images: input.images }))
+			.disposition;
 	}
 	async abort(): Promise<void> {
 		await this.connection.request({ type: "abort" });
@@ -825,6 +871,7 @@ export class RemoteAgentSession {
 							: content.map((part) => (part.type === "text" ? part.text : "")).join("");
 					this.prompt(text, {
 						streamingBehavior: options?.deliverAs ?? (this.isStreaming ? "followUp" : undefined),
+						source: "extension",
 					}).catch(report);
 				},
 				appendEntry: refuse("pi.appendEntry"),

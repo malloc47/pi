@@ -51,6 +51,8 @@ writeFileSync(
 	`export default function (pi) {
 	pi.registerCommand("deploy", { description: "Deploy (the session's)", handler: async (args) => pi.setSessionName("deployed " + args) });
 	pi.registerCommand("audit", { description: "Audit (the session's)", handler: async (args, ctx) => ctx.ui.notify("audited " + args, "info") });
+	// Writes an entry straight to the session manager, which no event announces (as an extension that appends under another entry does).
+	pi.registerCommand("stamp", { description: "Stamp (the session's)", handler: async (args, ctx) => void ctx.sessionManager.appendCustomEntry("stamp", { args }) });
 }
 `,
 );
@@ -72,8 +74,13 @@ const sessionCommand = [
 	`--session-dir ${q(sessionsDir)}`,
 ].join(" ");
 
-/** What the client's own half did: its commands' runs, its notices, and the interactive mode's redraws. */
-const client = { ran: [] as string[], notices: [] as string[], rebinds: 0 };
+/** What the client's own half did: its commands' runs, the input it heard, its notices, and the interactive mode's redraws. */
+const client = {
+	ran: [] as string[],
+	inputs: [] as Array<{ text: string; source: string }>,
+	notices: [] as string[],
+	rebinds: 0,
+};
 
 /** The client's local session, as main.ts builds one: the user's commands and a template of its own. */
 async function localRuntime(sessionManager: Harness["sessionManager"]): Promise<{
@@ -92,6 +99,14 @@ async function localRuntime(sessionManager: Harness["sessionManager"]): Promise<
 					pi.registerCommand("palette", {
 						description: "The client's own",
 						handler: async (args) => void client.ran.push(`palette ${args}`),
+					});
+					// A client half that routes what's typed: it rewrites one kind of input and keeps another.
+					pi.on("input", (event) => {
+						client.inputs.push({ text: event.text, source: event.source });
+						if (event.text.startsWith("route:"))
+							return { action: "transform", text: `routed: ${event.text.slice(6)}` };
+						if (event.text.startsWith("drop:")) return { action: "handled" };
+						return { action: "continue" };
 					});
 				},
 			},
@@ -277,6 +292,39 @@ describe("client mode on a session in another process", () => {
 		const last = userEntries(session.sessionManager.getEntries()).at(-1)!;
 		expect(textOf(last)).toBe("Summarize yesterday for the standup.");
 	}, 60_000);
+
+	test("the client's extensions hear what's typed first: the session gets what they make of it, nothing they handle, and its commands reach no input handler here", async () => {
+		client.inputs.length = 0;
+		const before = userEntries(session.sessionManager.getEntries()).length;
+		await session.prompt("route:to the session");
+		const users = userEntries(session.sessionManager.getEntries());
+		expect(textOf(users.at(-1)!)).toBe("routed: to the session");
+		expect(client.inputs).toEqual([{ text: "route:to the session", source: "interactive" }]);
+
+		let disposition: string | undefined;
+		await session.prompt("drop:kept here", {
+			preflightResult: (d) => {
+				disposition = d;
+			},
+		});
+		expect(disposition).toBe("handled");
+		expect(userEntries(session.sessionManager.getEntries())).toHaveLength(before + 1);
+		const { entries } = await rpc<{ entries: SessionEntry[] }>({ type: "get_entries" });
+		expect(userEntries(entries).map(textOf)).not.toContain("drop:kept here");
+
+		// A command of the session's runs there, before any input handler, as in pi.
+		await session.prompt("/audit the input");
+		await until(() => client.notices.includes("audited the input"));
+		expect(client.inputs.map((input) => input.text)).toEqual(["route:to the session", "drop:kept here"]);
+	}, 60_000);
+
+	test("a command the session handled is caught up before it returns, entries no event announced included", async () => {
+		await session.prompt("/stamp once");
+		const stamped = session.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom" && entry.customType === "stamp");
+		expect(stamped.map((entry) => (entry as { data?: { args?: string } }).data?.args)).toEqual(["once"]);
+	}, 30_000);
 
 	test("/tree moves the session's leaf, and a label set in the client is the session's", async () => {
 		await session.prompt("first");
