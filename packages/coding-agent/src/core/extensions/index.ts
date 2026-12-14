@@ -147,6 +147,9 @@ export type {
 	// Commands
 	RegisteredCommand,
 	RegisteredTool,
+	// Events - Remote UI (client mode)
+	RemoteUiRequestEvent,
+	RemoteUiRequestEventResult,
 	ReplacedSessionContext,
 	ResolvedCommand,
 	// Events - Resources
@@ -207,9 +210,6 @@ export type {
 	UIPromptKind,
 	UIPromptStartEvent,
 	UsageRecord,
-	// Events - Remote UI (client mode)
-	RemoteUiRequestEvent,
-	RemoteUiRequestEventResult,
 	// Events - User Bash
 	UserBashEvent,
 	UserBashEventResult,
