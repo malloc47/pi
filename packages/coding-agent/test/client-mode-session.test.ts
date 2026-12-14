@@ -17,11 +17,14 @@ import type { Model } from "@earendil-works/pi-ai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import type { ExtensionUIContext } from "../src/core/extensions/index.ts";
 import type { PromptTemplate } from "../src/core/prompt-templates.ts";
 import type { SessionEntry } from "../src/core/session-manager.ts";
 import { ClientModeError, connectRemote, RemoteAgentSession } from "../src/modes/client/remote-session.ts";
 import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { spawnSession } from "../src/modes/relay/session-port.ts";
+import { SessionRelay } from "../src/modes/relay/session-relay.ts";
 import { createHarness, createTestUiContext, type Harness } from "./suite/harness.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
@@ -164,13 +167,16 @@ async function localRuntime(sessionManager: Harness["sessionManager"]): Promise<
  * Attaches a client to `target`, binds its extensions, and subscribes to its events, as the
  * interactive mode does (`subscribe: false` leaves the last to the test). Returns what it heard.
  */
-async function attachClient(target: Awaited<ReturnType<typeof connectRemote>>, o: { subscribe?: boolean } = {}) {
+async function attachClient(
+	target: Awaited<ReturnType<typeof connectRemote>>,
+	o: { subscribe?: boolean; ui?: Partial<ExtensionUIContext> } = {},
+) {
 	const { runtime } = await localRuntime(target.sessionManager);
 	const host = await RemoteAgentSession.attach(target, runtime);
 	host.setRebindSession(async () => void client.rebinds++);
 	const session = host.session as unknown as RemoteAgentSession & AgentSession;
 	await session.bindExtensions({
-		uiContext: createTestUiContext({ notify: (message) => void client.notices.push(message) }),
+		uiContext: createTestUiContext({ notify: (message) => void client.notices.push(message), ...o.ui }),
 	});
 	const events: Rec[] = [];
 	if (o.subscribe !== false) session.subscribe((event) => void events.push(event));
@@ -708,6 +714,82 @@ describe("client mode on a scripted peer", () => {
 		await host.dispose();
 		await peer.close();
 	}, 30_000);
+});
+
+describe("client mode through the session relay", () => {
+	test("two clients on one session: one that attaches mid-reply draws it as it streams, a dialog answered in one closes in the other, and each hears its own responses", async () => {
+		const approve = join(root, "examples", "client-mode", "approve.ts");
+		const held = spawnSession(`${sessionCommand} -e ${q(approve)}`);
+		const relay = new SessionRelay();
+		relay.use(held);
+		const path = join(scratch, "relay.sock");
+		const server = createServer((socket) => void relay.attach(socket));
+		await new Promise<void>((done) => server.listen(path, done));
+		const asked: string[] = [];
+		// The first client leaves the dialog open until it's closed for it; the second allows it.
+		const first = await attachClient(await connectRemote({ socket: path }, clientDir), {
+			ui: {
+				select: (title, _options, opts) => {
+					asked.push(`first: ${title}`);
+					return new Promise((done) => opts?.signal?.addEventListener("abort", () => done(undefined)));
+				},
+			},
+		});
+		try {
+			client.notices.length = 0;
+			// A prompt returns once its run has ended, so the run goes on while the second client attaches.
+			const long = first.session.prompt("a long one");
+			const assistantUpdate = (event: Rec) => event.type === "message_update" && event.message?.role === "assistant";
+			await until(() => first.events.some(assistantUpdate), 30_000);
+
+			const second = await attachClient(await connectRemote({ socket: path }, clientDir), {
+				ui: {
+					select: async (title) => {
+						asked.push(`second: ${title}`);
+						return "Allow";
+					},
+				},
+			});
+			try {
+				// It joined mid-reply: the reply's start and its text so far, then the rest live.
+				await until(() => second.events.some((event) => event.type === "agent_end"), 30_000);
+				const types = second.events.map((event) => event.type);
+				expect(types.indexOf("message_start")).toBeGreaterThanOrEqual(0);
+				expect(types.indexOf("message_update")).toBeGreaterThan(types.indexOf("message_start"));
+				const ended = second.events.find(
+					(event) => event.type === "message_end" && event.message?.role === "assistant",
+				);
+				expect(JSON.stringify(ended?.message.content)).toContain("12. The session streams");
+				await long;
+				expect(first.events.filter((event) => event.type === "agent_end")).toHaveLength(1);
+
+				const note = second.session.prompt("send a note");
+				await until(() => asked.length === 2, 30_000);
+				expect(asked.sort()).toEqual([
+					expect.stringMatching(/^first: Allow send_note to /),
+					expect.stringMatching(/^second: Allow send_note to /),
+				]);
+				await until(() => client.notices.includes("The question was answered in another client."), 30_000);
+				await until(
+					() =>
+						second.events.some(
+							(event) =>
+								event.type === "tool_execution_end" && JSON.stringify(event.result).includes("Sent to team."),
+						),
+					30_000,
+				);
+				await note;
+				await until(() => first.events.filter((event) => event.type === "agent_end").length === 2, 30_000);
+			} finally {
+				await second.host.dispose();
+			}
+		} finally {
+			await first.host.dispose();
+			relay.close();
+			await new Promise<void>((done) => server.close(() => done()));
+			await held.close();
+		}
+	}, 90_000);
 });
 
 describe("a client that can't start", () => {

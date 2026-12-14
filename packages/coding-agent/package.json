@@ -18,6 +18,10 @@
 		},
 		"./rpc-entry": {
 			"import": "./dist/bundle/rpc-entry.js"
+		},
+		"./relay": {
+			"types": "./dist/relay.d.ts",
+			"import": "./dist/relay.js"
 		}
 	},
 	"files": [

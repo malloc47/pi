@@ -178,6 +178,9 @@
 			"@earendil-works/pi-coding-agent/hooks": [
 				"../../../packages/coding-agent/src/core/hooks/index.ts"
 			],
+			"@earendil-works/pi-coding-agent/relay": [
+				"../../../packages/coding-agent/src/relay.ts"
+			],
 			"@earendil-works/pi-coding-agent/*": [
 				"../../../packages/coding-agent/src/*"
 			],
