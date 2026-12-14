@@ -7,14 +7,15 @@
  *   what's in flight for a client that joins mid-run: a running tool's progress, the message being
  *   streamed, the working indicator) reaches it, in order, after the entries it follows;
  * - it forwards what the principal does (prompt, steer, abort, model and thinking changes), the
- *   client's extensions hearing what's typed first (the input event), as they would in the session;
+ *   client's extensions hearing what's typed first (the input event) and the model it chose
+ *   (model_select), as they would in the session;
  * - it draws the session's dialogs, offering each to the client's extensions first
  *   (remote_ui_request), so an extension's client half can draw a custom component for it.
  * What's the client's own (settings, themes, keybindings, the client's extensions with their
  * renderers, commands, and widgets) comes from a local AgentSession that never runs the agent, on
  * the mirror's session manager. What's the session's (its directory, context files, skills,
- * prompts, and commands, and its tree) is the session's, read over RPC: the client lists and
- * completes them, and what acts on them runs there.
+ * prompts, commands, and models, and its tree) is the session's, read over RPC: the client lists
+ * and completes them, and what acts on them runs there.
  */
 
 import { dirname } from "node:path";
@@ -24,6 +25,7 @@ import {
 	contentText,
 	type ImageContent,
 	type Model,
+	type ModelsRefreshResult,
 	parseStreamingJson,
 	type TextContent,
 	type ThinkingContent,
@@ -41,6 +43,7 @@ import type {
 } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type { ExtensionRunner, ExtensionUIContext, InputSource, ResolvedCommand } from "../../core/extensions/index.ts";
+import type { ModelRuntime } from "../../core/model-runtime.ts";
 import { expandPromptTemplate, type PromptTemplate } from "../../core/prompt-templates.ts";
 import type { ResourceLoader } from "../../core/resource-loader.ts";
 import { type SessionEntry, SessionManager } from "../../core/session-manager.ts";
@@ -145,7 +148,11 @@ export class RemoteAgentSession {
 	private sessionCommands = new Set<string>();
 	/** Where the session's context came from (get_context_files): paths only. */
 	private context: RpcContextFiles = { contextFiles: [], appendSystemPromptSources: [] };
+	/** The session's models (get_available_models), which /model lists, and why the last look failed. */
+	private models: Model<any>[] = [];
+	private modelsError: string | undefined;
 	private runnerView: { target: ExtensionRunner; view: ExtensionRunner } | undefined;
+	private modelsView: { target: ModelRuntime; view: ModelRuntime } | undefined;
 	/** The assistant message being streamed, rebuilt from deltas, and each tool call's partial JSON. */
 	private streaming: AssistantMessage | undefined;
 	private partialJson = new Map<number, string>();
@@ -338,9 +345,10 @@ export class RemoteAgentSession {
 	}
 
 	/**
-	 * Stats, thinking levels, the session's commands, and where its context came from, which RPC
-	 * answers but doesn't announce. A session or relay that doesn't answer the last two (an older pi,
-	 * a relay that doesn't carry them) leaves them empty: the client never lists its own instead.
+	 * Stats, thinking levels, the session's commands, where its context came from, and its models,
+	 * which RPC answers but doesn't announce. A session or relay that doesn't answer the last three
+	 * (an older pi, a relay that doesn't carry them) leaves them empty: the client never lists its
+	 * own instead.
 	 */
 	private async refresh(): Promise<void> {
 		const optional = <T>(command: Rec, fallback: T) => this.connection.request<T>(command).catch(() => fallback);
@@ -349,12 +357,28 @@ export class RemoteAgentSession {
 			this.connection.request<{ levels: ThinkingLevel[] }>({ type: "get_available_thinking_levels" }),
 			optional<{ commands: RpcSlashCommand[] }>({ type: "get_commands" }, { commands: [] }),
 			optional<RpcContextFiles>({ type: "get_context_files" }, { contextFiles: [], appendSystemPromptSources: [] }),
+			this.refreshModels(),
 		]);
 		this.stats = stats;
 		this.levels = levels.levels;
 		this.commands = commands.commands;
 		this.sessionCommands = new Set(commands.commands.map((command) => command.name));
 		this.context = context;
+	}
+
+	/** The session's models, looked at again: what a refresh of the model catalogs is in client mode. */
+	private async refreshModels(): Promise<ModelsRefreshResult> {
+		try {
+			this.models = (
+				await this.connection.request<{ models: Model<any>[] }>({ type: "get_available_models" })
+			).models;
+			this.modelsError = undefined;
+			return { aborted: false, errors: new Map() };
+		} catch (error) {
+			const reason = error instanceof Error ? error : new Error(String(error));
+			this.modelsError = `The session's models couldn't be listed: ${reason.message}`;
+			return { aborted: false, errors: new Map([["the session", reason]]) };
+		}
 	}
 
 	/** Runs `step` in turn with the events, so a catch-up after a command doesn't race theirs. */
@@ -631,21 +655,47 @@ export class RemoteAgentSession {
 	abortBranchSummary(): void {
 		void this.connection.request({ type: "abort_branch_summary" }).catch((error) => this.report(error));
 	}
-	async setModel(model: Model<any>): Promise<void> {
+	/**
+	 * /model's choice, and an extension's pi.setModel: the session's model changes, for its next
+	 * turn. Its default model is the session's settings, which a client doesn't write, so a choice
+	 * made as the default is said to be the session's model alone.
+	 */
+	async setModel(model: Model<any>, options?: { persist?: boolean }): Promise<void> {
+		const previous = this.model;
 		this.state_.model = await this.connection.request({
 			type: "set_model",
 			provider: model.provider,
 			modelId: model.id,
 		});
-		this.levels = (await this.connection.request({ type: "get_available_thinking_levels" })).levels;
+		await this.modelChanged(previous, "set");
+		if (options?.persist)
+			this.ui?.notify(
+				"Client mode changed the session's model, not its default: that's the session's settings, which a client doesn't write.",
+				"warning",
+			);
 	}
-	async cycleModel(): Promise<ModelCycleResult | undefined> {
-		const result = await this.connection.request<ModelCycleResult | null>({ type: "cycle_model" });
+	/** The model cycle (Ctrl+P, and Shift+Ctrl+P back) goes through the session's models, in its scope. */
+	async cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
+		const previous = this.model;
+		const result = await this.connection.request<ModelCycleResult | null>({
+			type: "cycle_model",
+			...(direction === "backward" ? { direction } : {}),
+		});
 		if (!result) return undefined;
 		this.state_.model = result.model;
 		this.state_.thinkingLevel = result.thinkingLevel;
-		this.levels = (await this.connection.request({ type: "get_available_thinking_levels" })).levels;
+		await this.modelChanged(previous, "cycle");
 		return result;
+	}
+	/**
+	 * After the session's model changed: its thinking levels, which follow the model, and the
+	 * client's extensions told, as the session's are (model_select), when it's another model.
+	 */
+	private async modelChanged(previous: Model<any> | undefined, source: "set" | "cycle"): Promise<void> {
+		this.levels = (await this.connection.request({ type: "get_available_thinking_levels" })).levels;
+		const model = this.model;
+		if (!model || (previous?.provider === model.provider && previous.id === model.id)) return;
+		await this.local.extensionRunner.emit({ type: "model_select", model, previousModel: previous, source });
 	}
 	setThinkingLevel(level: ThinkingLevel): void {
 		this.state_.thinkingLevel = level;
@@ -763,7 +813,7 @@ export class RemoteAgentSession {
 	}
 
 	// ---------------------------------------------------------------------------------------------
-	// The client's own: settings, resources, models for display, its extensions
+	// The client's own: settings, resources, its extensions; and what of them is the session's
 	// ---------------------------------------------------------------------------------------------
 
 	get settingsManager() {
@@ -792,8 +842,40 @@ export class RemoteAgentSession {
 			getAppendSystemPromptSources: () => this.context.appendSystemPromptSources,
 		};
 	}
-	get modelRuntime() {
-		return this.local.modelRuntime;
+	/**
+	 * The client's model runtime, but for the models, which are the session's: what /model lists,
+	 * Ctrl+P goes through, and /model's search finds are the session's (get_available_models),
+	 * since only the session calls a model, and a refresh of the catalogs asks the session for them
+	 * again. The rest (logging in and out, credentials) is the client's own, which has none.
+	 */
+	get modelRuntime(): ModelRuntime {
+		const target = this.local.modelRuntime;
+		if (this.modelsView?.target !== target) {
+			const remote = this;
+			const find = (provider: string, id: string) =>
+				remote.models.find((model) => model.provider === provider && model.id === id);
+			const view = new Proxy(target, {
+				get(runtime, property) {
+					switch (property) {
+						case "getAvailableSnapshot":
+							return () => remote.models;
+						case "getAvailable":
+							return async (provider?: string) =>
+								provider ? remote.models.filter((model) => model.provider === provider) : remote.models;
+						case "getModel":
+							return (provider: string, id: string) => find(provider, id) ?? runtime.getModel(provider, id);
+						case "getError":
+							return () => remote.modelsError;
+						case "refresh":
+							return () => remote.refreshModels();
+					}
+					const value = Reflect.get(runtime, property, runtime);
+					return typeof value === "function" ? value.bind(runtime) : value;
+				},
+			});
+			this.modelsView = { target, view };
+		}
+		return this.modelsView.view;
 	}
 	/**
 	 * The client's extension runner, with the session's extension commands added to what it lists, so

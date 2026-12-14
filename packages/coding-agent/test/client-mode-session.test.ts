@@ -2,9 +2,9 @@
  * Client mode against a session in another process: a real `pi --mode rpc` child (its model the
  * client-mode example's scripted one), with its own directory, context file, skill, prompt template,
  * and extension commands, and a client whose local session has commands and a template of its own.
- * Covers the session tree, the command split, the client's identity, and how a client that can't
- * start ends, and the client's own startup in a pseudo-terminal. A small scripted RPC peer stands
- * in where a real session can't show what was sent.
+ * Covers the session tree, the command split, the client's identity, the session's models, and how
+ * a client that can't start ends, and the client's own startup in a pseudo-terminal. A small
+ * scripted RPC peer stands in where a real session can't show what was sent.
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -13,12 +13,15 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { Model } from "@earendil-works/pi-ai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import type { PromptTemplate } from "../src/core/prompt-templates.ts";
 import type { SessionEntry } from "../src/core/session-manager.ts";
 import { ClientModeError, connectRemote, RemoteAgentSession } from "../src/modes/client/remote-session.ts";
+import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
+import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { createHarness, createTestUiContext, type Harness } from "./suite/harness.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
@@ -57,8 +60,19 @@ writeFileSync(
 }
 `,
 );
+// More of the session's models: a provider of two, each reply saying which model gave it.
+writeFileSync(
+	join(scratch, "more-models.ts"),
+	`import { fauxAssistantMessage, fauxProvider, fauxText } from "@earendil-works/pi-ai";
+export default function (pi) {
+	const provider = fauxProvider({ provider: "faux-two", models: [{ id: "faux-2", reasoning: true }, { id: "faux-3" }] });
+	provider.setResponses(Array.from({ length: 32 }, () => (_context, _options, _state, model) => fauxAssistantMessage([fauxText("from " + model.id)])));
+	pi.registerProvider(provider.provider);
+}
+`,
+);
 
-/** The session: pi in RPC mode in its own directory, on the scripted model. */
+/** The session: pi in RPC mode in its own directory, on the scripted model, with two more. */
 const sessionCommand = [
 	`cd ${q(projectDir)} &&`,
 	`exec env PI_CODING_AGENT_DIR=${q(agentDir)} PI_OFFLINE=1`,
@@ -69,17 +83,19 @@ const sessionCommand = [
 	"--mode rpc",
 	`-e ${q(fauxModel)}`,
 	`-e ${q(join(scratch, "session-ext.ts"))}`,
+	`-e ${q(join(scratch, "more-models.ts"))}`,
 	`--skill ${q(join(scratch, "skills", "lint"))}`,
 	`--prompt-template ${q(join(scratch, "review.md"))}`,
 	"--model faux/faux-1",
 	`--session-dir ${q(sessionsDir)}`,
 ].join(" ");
 
-/** What the client's own half did: its commands' runs, the input it heard, the run starts it heard, its notices, and the interactive mode's redraws. */
+/** What the client's own half did: its commands' runs, the input it heard, the run starts and model changes it heard, its notices, and the interactive mode's redraws. */
 const client = {
 	ran: [] as string[],
 	inputs: [] as Array<{ text: string; source: string }>,
 	starts: 0,
+	selected: [] as string[],
 	notices: [] as string[],
 	rebinds: 0,
 };
@@ -111,6 +127,9 @@ async function localRuntime(sessionManager: Harness["sessionManager"]): Promise<
 						return { action: "continue" };
 					});
 					pi.on("agent_start", () => void client.starts++);
+					pi.on("model_select", (event) => {
+						client.selected.push(`${event.source} ${event.model.provider}/${event.model.id}`);
+					});
 				},
 			},
 		],
@@ -125,6 +144,8 @@ async function localRuntime(sessionManager: Harness["sessionManager"]): Promise<
 	};
 	const loader = createTestResourceLoader({ extensionsResult });
 	const harness = await createHarness({
+		// The client's own model, which it never lists: only the session calls a model.
+		provider: "client-own",
 		sessionManager,
 		resourceLoader: { ...loader, getPrompts: () => ({ prompts: [standup], diagnostics: [] }) },
 	});
@@ -237,6 +258,8 @@ function attachReads(command: Rec): { data?: unknown } | undefined {
 			return { data: { commands: [] } };
 		case "get_context_files":
 			return { data: { contextFiles: [], appendSystemPromptSources: [] } };
+		case "get_available_models":
+			return { data: { models: [] } };
 	}
 	return undefined;
 }
@@ -429,6 +452,69 @@ describe("client mode on a session in another process", () => {
 	test("the session answers abort_compaction", async () => {
 		await expect(rpc({ type: "abort_compaction" })).resolves.toBeUndefined();
 	}, 30_000);
+
+	test("/model lists the session's models, not the client's, and the one chosen runs the session's next turn; the model cycle goes both ways there, the thinking level is the session's, and the client's extensions hear each change", async () => {
+		const names = (models: readonly Model<any>[]) => models.map((model) => `${model.provider}/${model.id}`).sort();
+		const runtime = session.modelRuntime;
+		// The session's, never the client's own (client-own/faux-1, which has credentials here).
+		expect(names(runtime.getAvailableSnapshot())).toEqual(["faux-two/faux-2", "faux-two/faux-3", "faux/faux-1"]);
+		expect(runtime.getModel("faux-two", "faux-3")?.id).toBe("faux-3");
+
+		// /model's selector, on what the interactive mode gives it, looks again when it opens: at the session.
+		initTheme("dark");
+		let chosen: Model<any> | undefined;
+		const selector = new ModelSelectorComponent(
+			{ requestRender: () => {} } as never,
+			session.model,
+			runtime,
+			session.scopedModels,
+			(model) => {
+				chosen = model;
+			},
+			() => {},
+		);
+		await until(() => selector.render(120).join("\n").includes("Model catalogs refreshed."));
+		const listed = selector.render(120).join("\n");
+		for (const id of ["faux-1", "faux-2", "faux-3"]) expect(listed).toContain(id);
+		expect(listed).not.toContain("client-own");
+		for (const key of "faux-2") selector.handleInput(key);
+		selector.handleInput("\r");
+		expect(chosen?.id).toBe("faux-2");
+
+		client.selected.length = 0;
+		await session.setModel(chosen!);
+		expect((await rpc({ type: "get_state" })).model).toMatchObject({ provider: "faux-two", id: "faux-2" });
+		expect(session.model).toMatchObject({ provider: "faux-two", id: "faux-2" });
+		expect(client.selected).toEqual(["set faux-two/faux-2"]);
+		await session.prompt("which model?");
+		const reply = session.sessionManager.getEntries().findLast((entry) => entry.type === "message")!;
+		expect(reply.message).toMatchObject({ role: "assistant", provider: "faux-two", model: "faux-2" });
+		expect(textOf(reply as Extract<SessionEntry, { type: "message" }>)).toBe("from faux-2");
+
+		// Its thinking levels follow the model; the one set is the session's.
+		expect(session.getAvailableThinkingLevels()).toContain("high");
+		session.setThinkingLevel("high");
+		// Sent before this read, on the one connection.
+		await expect(rpc({ type: "get_state" })).resolves.toMatchObject({ thinkingLevel: "high" });
+
+		// Ctrl+P and Shift+Ctrl+P: the session's cycle, in the direction asked.
+		const forward = (await session.cycleModel("forward"))!.model;
+		const back = (await session.cycleModel("backward"))!.model;
+		expect(back).toMatchObject({ provider: "faux-two", id: "faux-2" });
+		const further = (await session.cycleModel("backward"))!.model;
+		expect(`${further.provider}/${further.id}`).not.toBe(`${forward.provider}/${forward.id}`);
+		expect((await rpc({ type: "get_state" })).model).toMatchObject({ provider: further.provider, id: further.id });
+		expect(client.selected.slice(1).every((selected) => selected.startsWith("cycle "))).toBe(true);
+		expect(client.selected).toHaveLength(4);
+
+		// A choice made as the default is the session's model alone, said so.
+		client.notices.length = 0;
+		await session.setModel(runtime.getModel("faux", "faux-1")!, { persist: true });
+		expect((await rpc({ type: "get_state" })).model).toMatchObject({ provider: "faux", id: "faux-1" });
+		expect(client.notices).toEqual([
+			expect.stringMatching(/^Client mode changed the session's model, not its default/),
+		]);
+	}, 60_000);
 });
 
 describe("client mode on a scripted peer", () => {
@@ -589,7 +675,7 @@ const plain = (raw: string) =>
 
 describe("pi --client in a terminal", () => {
 	test.skipIf(!pty)(
-		"starts with no word of models of its own: the session it draws has the model",
+		"starts with no word of models of its own, lists the session's in /model, and the one chosen there answers the next prompt",
 		async () => {
 			// The client's own agent dir has no credentials or models, as a client's is meant to.
 			const agent = join(scratch, "terminal-agent");
@@ -631,6 +717,18 @@ describe("pi --client in a terminal", () => {
 				// startup's warnings have been drawn by the time it takes input.
 				await until(() => shown().includes("faux-1"), 30_000);
 				await pause(1500);
+				expect(shown()).not.toContain("No models available");
+				// /model's selector (Ctrl+L) lists the session's models; its search picks one, Enter chooses it.
+				child.stdin.write("\x0c");
+				await until(() => shown().includes("faux-3"), 15_000);
+				child.stdin.write("faux-3");
+				await pause(300);
+				child.stdin.write("\r");
+				await until(() => shown().includes("Model: faux-3"), 15_000);
+				child.stdin.write("which model?");
+				await pause(300);
+				child.stdin.write("\r");
+				await until(() => shown().includes("from faux-3"), 30_000);
 				expect(shown()).not.toContain("No models available");
 				// Ctrl+D leaves, and the session ends with the client.
 				child.stdin.write("\x04");

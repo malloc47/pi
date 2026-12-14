@@ -234,6 +234,12 @@ Cycle to the next available model. Returns `null` data if only one model availab
 {"type": "cycle_model"}
 ```
 
+Optional `direction`: `"forward"` (the default) or `"backward"`, as the interactive mode's model cycle keys go.
+
+```json
+{"type": "cycle_model", "direction": "backward"}
+```
+
 Response:
 ```json
 {

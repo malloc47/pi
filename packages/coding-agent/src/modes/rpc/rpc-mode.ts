@@ -502,7 +502,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "cycle_model": {
-				const result = await session.cycleModel();
+				const result = await session.cycleModel(command.direction === "backward" ? "backward" : "forward");
 				if (!result) {
 					return success(id, "cycle_model", null);
 				}
