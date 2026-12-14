@@ -7,7 +7,7 @@
  *   what's in flight for a client that joins mid-run: a running tool's progress, the message being
  *   streamed, the working indicator) reaches it, in order, after the entries it follows. An entry an
  *   event announces is mirrored with that event, not before, though the session wrote it sooner;
- * - it forwards what the principal does (prompt, steer, abort, model and thinking changes), the
+ * - it forwards what the user does (prompt, steer, abort, model and thinking changes), the
  *   client's extensions hearing what's typed first (the input event) and the model it chose
  *   (model_select), as they would in the session;
  * - it draws the session's dialogs, offering each to the client's extensions first
@@ -121,7 +121,7 @@ const OBSERVED = new Set([
 const notCarried = (what: string) => new Error(`${what} isn't carried to the session in client mode`);
 
 /**
- * What client mode refuses, and why, said where the principal asked for it. The interactive mode's
+ * What client mode refuses, and why, said where the user asked for it. The interactive mode's
  * selectors for these work on files in this process, which in a client aren't the session's.
  */
 const REFUSED = {
@@ -570,7 +570,7 @@ export class RemoteAgentSession {
 	}
 
 	// ---------------------------------------------------------------------------------------------
-	// What the principal does, forwarded
+	// What the user does, forwarded
 	// ---------------------------------------------------------------------------------------------
 
 	/** The name of the command `text` invokes (`/name args`), if it's one. */
@@ -600,7 +600,7 @@ export class RemoteAgentSession {
 	}
 
 	/**
-	 * The client's extensions hear the principal's input before it's sent, as they would in the
+	 * The client's extensions hear the user's input before it's sent, as they would in the
 	 * session's own process, so a client half can route or rewrite what's typed: what no extension
 	 * command takes goes through their `input` handlers (a template only the client has expanded
 	 * first, as the session can't). One that handles it sends nothing; what they transform it into
@@ -1091,7 +1091,7 @@ export class RemoteAgentSession {
 				ui?.setTitle(request.title);
 				return;
 			case "set_editor_text":
-				// A draft the principal sees, and sends or not; never sent for them.
+				// A draft the user sees, and sends or not; never sent for them.
 				ui?.setEditorText(request.text);
 				return;
 		}
@@ -1241,7 +1241,7 @@ export class RemoteAgentSession {
 		return result;
 	}
 
-	/** Says why something wasn't done, where the principal asked for it, and reports it cancelled. */
+	/** Says why something wasn't done, where the user asked for it, and reports it cancelled. */
 	private refused(why: string): { cancelled: true } {
 		this.ui?.notify(why, "error");
 		return { cancelled: true };

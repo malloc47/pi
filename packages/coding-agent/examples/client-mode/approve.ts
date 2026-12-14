@@ -1,6 +1,6 @@
 /**
  * Client mode's demo of an approval, the session's alone: a send_note tool and a tool_call gate
- * that asks the principal before it runs, as a guard would. The question is a select dialog, which
+ * that asks the user before it runs, as a guard would. The question is a select dialog, which
  * crosses RPC as it is and which the client draws as pi's own dialog. No client half is needed.
  */
 
@@ -23,6 +23,6 @@ export default function approve(pi: ExtensionAPI): void {
 		const answer = await ctx.ui.select(`Allow send_note to ${JSON.stringify(event.input)}?`, ["Allow", "Deny"], {
 			signal: ctx.signal,
 		});
-		return answer === "Allow" ? undefined : { block: true, reason: "The principal denied it." };
+		return answer === "Allow" ? undefined : { block: true, reason: "The user denied it." };
 	});
 }

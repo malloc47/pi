@@ -6,7 +6,7 @@
  *   asks for the board as an input dialog titled `board:` plus the board, waits for the answer
  *   ("1a, 2c"), and records what was decided as a `board-decided` entry.
  * - The client's half draws that dialog as the board component (remote_ui_request), from the
- *   session's state the dialog carries, and sends back the principal's answer, which reaches the
+ *   session's state the dialog carries, and sends back the user's answer, which reaches the
  *   tool call waiting in the session. It closes the board if the session stops waiting.
  * - Both halves keep a widget of what's been decided, drawn from the session's entries, which the
  *   client mirrors.
@@ -98,7 +98,7 @@ export default function board(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "board",
 		label: "Board",
-		description: "Put several decisions to the principal at once, each with its options.",
+		description: "Put several decisions to the user at once, each with its options.",
 		parameters: BoardSchema,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const board = params as Board;
@@ -113,7 +113,7 @@ export default function board(pi: ExtensionAPI): void {
 				answers = reply ? parseReply(board, reply) : undefined;
 			}
 			if (!answers)
-				return { content: [{ type: "text", text: "The principal closed the board." }], details: { answers: [] } };
+				return { content: [{ type: "text", text: "The user closed the board." }], details: { answers: [] } };
 			pi.appendEntry("board-decided", { title: board.title, answers });
 			const text = board.items.map((item, i) => `${i + 1}. ${item.question}: ${answers[i]}`).join("\n");
 			return { content: [{ type: "text", text }], details: { answers } };
