@@ -197,6 +197,10 @@
           "path": "rpc-extension-ui.md"
         },
         {
+          "title": "Client Mode",
+          "path": "client-mode.md"
+        },
+        {
           "title": "Message Types",
           "path": "message-types.md"
         }
