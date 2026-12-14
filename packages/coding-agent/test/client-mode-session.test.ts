@@ -576,6 +576,107 @@ describe("client mode on a scripted peer", () => {
 		await peer.close();
 	}, 30_000);
 
+	test("an entry the session wrote before the client heard of it waits for its own event: the mirror holds what its listeners were told of, no more", async () => {
+		const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } };
+		const user = { role: "user", content: [{ type: "text", text: "ping" }], timestamp: 1000 };
+		const context = { role: "custom", customType: "context", content: "what the session knows", display: false };
+		const reply = {
+			role: "assistant",
+			content: [{ type: "text", text: "pong" }],
+			api: "faux",
+			provider: "faux",
+			model: "faux-1",
+			usage,
+			stopReason: "stop",
+			timestamp: 1001,
+		};
+		const entry = (id: string, parentId: string | null, rest: Rec) =>
+			({ id, parentId, timestamp: new Date(0).toISOString(), ...rest }) as SessionEntry;
+		// What the session has written by the time it answers the client's first look after the
+		// prompt: an extension's entry, the message, the context message, and already the reply.
+		const written = [
+			entry("x1", null, { type: "custom", customType: "routed", data: {} }),
+			entry("u1", "x1", { type: "message", message: user }),
+			entry("c1", "u1", {
+				type: "custom_message",
+				customType: "context",
+				content: context.content,
+				display: false,
+			}),
+			entry("a1", "c1", { type: "message", message: reply }),
+		];
+		let prompted = false;
+		const since = (id: string | undefined) => {
+			const all = prompted ? written : [];
+			const from = id === undefined ? 0 : all.findIndex((e) => e.id === id) + 1;
+			return { entries: all.slice(from), leafId: all.at(-1)?.id ?? null };
+		};
+		const run = [
+			{ type: "entry_appended", entry: written[0] },
+			{ type: "agent_start" },
+			{ type: "turn_start" },
+			{ type: "message_start", message: user },
+			{ type: "message_end", message: user },
+			{ type: "message_start", message: context },
+			{ type: "message_end", message: context },
+			{ type: "message_start", message: { ...reply, content: [] } },
+			{
+				type: "message_update",
+				message: reply,
+				assistantMessageEvent: { type: "text_start", contentIndex: 0 },
+			},
+			{
+				type: "message_update",
+				message: reply,
+				assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "pong" },
+			},
+			{ type: "message_end", message: reply },
+			{ type: "turn_end", message: reply, toolResults: [] },
+			{ type: "agent_end", messages: [user, reply] },
+			{ type: "agent_settled" },
+		];
+		const peer = await scriptedPeer(
+			(command) => {
+				if (command.type === "get_entries") return { data: since(command.since) };
+				if (command.type === "prompt") {
+					prompted = true;
+					return { data: { disposition: "started" } };
+				}
+				return attachReads(command);
+			},
+			(command) => (command.type === "prompt" ? run : []),
+		);
+		const { host, session } = await attachClient(await connectRemote({ socket: peer.path }, clientDir), {
+			subscribe: false,
+		});
+		// What the mirror held as each event reached a listener, and its leaf.
+		const heard: string[] = [];
+		session.subscribe((event) => {
+			const role = (event as { message?: { role?: string } }).message?.role;
+			const ids = session.sessionManager.getEntries().map((e) => e.id);
+			heard.push(`${event.type}${role ? `:${role}` : ""} [${ids.join(" ")}] ${session.sessionManager.getLeafId()}`);
+		});
+		await session.prompt("ping");
+		expect(heard).toEqual([
+			"entry_appended [x1] x1",
+			"agent_start [x1] x1",
+			"turn_start [x1] x1",
+			"message_start:user [x1] x1",
+			"message_end:user [x1] x1",
+			"message_start:custom [x1 u1] u1",
+			"message_end:custom [x1 u1] u1",
+			"message_start:assistant [x1 u1 c1] c1",
+			"message_update:assistant [x1 u1 c1] c1",
+			"message_update:assistant [x1 u1 c1] c1",
+			"message_end:assistant [x1 u1 c1] c1",
+			"turn_end:assistant [x1 u1 c1 a1] a1",
+			"agent_end [x1 u1 c1 a1] a1",
+			"agent_settled [x1 u1 c1 a1] a1",
+		]);
+		await host.dispose();
+		await peer.close();
+	}, 30_000);
+
 	test("compaction is cancelled alone, and a session without abort_compaction gets abort", async () => {
 		for (const refuses of [false, true]) {
 			const peer = await scriptedPeer((command) =>

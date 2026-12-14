@@ -5,7 +5,8 @@
  *   streamed assistant message from RPC's deltas. It follows the events once the interactive mode
  *   has subscribed and drawn the snapshot, so what comes after the snapshot (a relay's replay of
  *   what's in flight for a client that joins mid-run: a running tool's progress, the message being
- *   streamed, the working indicator) reaches it, in order, after the entries it follows;
+ *   streamed, the working indicator) reaches it, in order, after the entries it follows. An entry an
+ *   event announces is mirrored with that event, not before, though the session wrote it sooner;
  * - it forwards what the principal does (prompt, steer, abort, model and thinking changes), the
  *   client's extensions hearing what's typed first (the input event) and the model it chose
  *   (model_select), as they would in the session;
@@ -130,6 +131,19 @@ const REFUSED = {
 		"/import isn't carried in client mode: the file is on this side, and the client sends the session no files. Import it in the session's own pi.",
 	setup: "Client mode can't run a new session's setup or callback here: the new session is the session's.",
 } as const;
+
+/** Finds the entry the session writes for a message at its message_end: a custom message's, or another's by its role and time. */
+function writtenFor(message: Rec): (entry: SessionEntry) => boolean {
+	if (message.role === "custom") {
+		const content = JSON.stringify(message.content);
+		return (entry) =>
+			entry.type === "custom_message" &&
+			entry.customType === message.customType &&
+			JSON.stringify(entry.content) === content;
+	}
+	return (entry) =>
+		entry.type === "message" && entry.message.role === message.role && entry.message.timestamp === message.timestamp;
+}
 
 /** The text of a user message, as the session's fork selector shows it. */
 function messageText(content: unknown): string {
@@ -388,17 +402,33 @@ export class RemoteAgentSession {
 		return turn;
 	}
 
-	/** Takes the entries the session appended since the last look; RPC announces only some. */
-	private async catchUp(): Promise<void> {
+	/**
+	 * Takes the entries the session appended since the last look; RPC announces only some. After an
+	 * event that announced an entry (`through` finds it), only as far as that entry: by the time the
+	 * session answers it may have written more (a reply already in its file as the client hears of
+	 * the message it answers), and those wait for their own events, so the mirror never holds what
+	 * the listeners haven't been told of, and what draws from it doesn't draw it twice. When it isn't
+	 * there (an entry the session didn't write), or the session had to be read whole, all of them.
+	 */
+	private async catchUp(through?: (entry: SessionEntry) => boolean): Promise<void> {
 		let result: { entries: SessionEntry[]; leafId: string | null };
+		let whole = false;
 		try {
 			result = await this.connection.request({ type: "get_entries", since: this.lastEntryId });
 		} catch {
 			result = await this.connection.request({ type: "get_entries" });
 			this.sessionManager.mirrorEntries([], { replace: true });
+			whole = true;
 		}
-		this.sessionManager.mirrorEntries(result.entries, { leafId: result.leafId });
-		this.lastEntryId = result.entries.at(-1)?.id ?? this.lastEntryId;
+		let { entries, leafId } = result;
+		const at = through && !whole ? entries.findIndex(through) : -1;
+		if (at >= 0 && at < entries.length - 1) {
+			entries = entries.slice(0, at + 1);
+			// The leaf as that entry left it, not where the entries after it moved it.
+			leafId = entries[at].id;
+		}
+		this.sessionManager.mirrorEntries(entries, { leafId });
+		this.lastEntryId = entries.at(-1)?.id ?? this.lastEntryId;
 	}
 
 	private async apply(record: Rec): Promise<void> {
@@ -419,10 +449,10 @@ export class RemoteAgentSession {
 				break;
 			case "compaction_end":
 				this.state_.isCompacting = false;
-				await this.catchUp();
+				await this.catchUp((entry) => entry.type === "compaction");
 				break;
 			case "entry_appended":
-				await this.catchUp();
+				await this.catchUp((entry) => entry.id === record.entry?.id);
 				break;
 			case "auto_retry_start":
 				this.retry = record.attempt;
@@ -435,7 +465,7 @@ export class RemoteAgentSession {
 				break;
 			case "session_info_changed":
 				this.state_.sessionName = record.name;
-				await this.catchUp();
+				await this.catchUp((entry) => entry.type === "session_info");
 				break;
 			case "bash_execution_update":
 				this.bashChunk?.(record.delta);
@@ -465,7 +495,7 @@ export class RemoteAgentSession {
 		// A settled run is caught up before anyone hears of it; a message's entry, after.
 		if (record.type === "agent_settled") await this.settle();
 		this.emit(event);
-		if (record.type === "message_end") await this.catchUp();
+		if (record.type === "message_end") await this.catchUp(writtenFor(record.message));
 		if (record.type === "agent_settled") for (const resolve of this.settledWaiters.splice(0)) resolve();
 	}
 
