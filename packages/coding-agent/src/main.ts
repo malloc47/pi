@@ -962,7 +962,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		// "Could not restore model x/y. Using a/b." is set again on /resume and /fork. As a diagnostic, every
 		// mode reports it at startup and after each replacement. Without any model, the message is login
 		// guidance instead: interactive mode shows it at startup, the other modes exit with it below.
-		if (created.modelFallbackMessage && created.session.model) {
+		// A client's own session runs no model, so it has none by design: the session it draws has
+		// the model, and the client says nothing of its own.
+		if (created.modelFallbackMessage && created.session.model && !remote) {
 			diagnostics.push({ type: "warning", message: created.modelFallbackMessage });
 		}
 

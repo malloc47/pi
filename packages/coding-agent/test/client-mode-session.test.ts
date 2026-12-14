@@ -3,10 +3,11 @@
  * client-mode example's scripted one), with its own directory, context file, skill, prompt template,
  * and extension commands, and a client whose local session has commands and a template of its own.
  * Covers the session tree, the command split, the client's identity, and how a client that can't
- * start ends. A small scripted RPC peer stands in where a real session can't show what was sent.
+ * start ends, and the client's own startup in a pseudo-terminal. A small scripted RPC peer stands
+ * in where a real session can't show what was sent.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -572,4 +573,76 @@ describe("the interactive mode in client mode", () => {
 			expect(body(name), name).not.toContain("sessionManager.getCwd()");
 		}
 	});
+});
+
+/** util-linux's script, which gives pi's TUI a pseudo-terminal (Node has none of its own); without it, the case is skipped. */
+const pty =
+	process.platform === "linux" &&
+	(spawnSync("script", ["--version"], { encoding: "utf8" }).stdout ?? "").includes("util-linux");
+/** A terminal's output as text, without its control sequences. */
+const plain = (raw: string) =>
+	raw
+		.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+		.replace(/\u001b[\]P_^][\s\S]*?(\u0007|\u001b\\)/g, "")
+		.replace(/\u001b[()][0-9A-Za-z]/g, "")
+		.replace(/\u001b[=>78]/g, "");
+
+describe("pi --client in a terminal", () => {
+	test.skipIf(!pty)(
+		"starts with no word of models of its own: the session it draws has the model",
+		async () => {
+			// The client's own agent dir has no credentials or models, as a client's is meant to.
+			const agent = join(scratch, "terminal-agent");
+			mkdirSync(agent, { recursive: true });
+			const command = [
+				process.execPath,
+				"--import",
+				resolverUrl,
+				cliPath,
+				"--client",
+				sessionCommand,
+				"--no-extensions",
+				"--no-skills",
+				"--no-prompt-templates",
+				"--no-themes",
+				"--no-context-files",
+				"--offline",
+			]
+				.map(q)
+				.join(" ");
+			const child = spawn("script", ["-qfec", `stty cols 120 rows 40; exec ${command}`, "/dev/null"], {
+				cwd: clientDir,
+				env: { ...process.env, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", TERM: "xterm-256color" },
+				stdio: ["pipe", "pipe", "pipe"],
+				detached: true,
+			});
+			let raw = "";
+			child.stdout.on("data", (data) => {
+				raw += data;
+			});
+			child.stderr.on("data", (data) => {
+				raw += data;
+			});
+			const exited = new Promise<void>((done) => child.on("exit", () => done()));
+			const shown = () => plain(raw);
+			const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+			try {
+				// The footer names the session's model once the client has drawn the session, and the
+				// startup's warnings have been drawn by the time it takes input.
+				await until(() => shown().includes("faux-1"), 30_000);
+				await pause(1500);
+				expect(shown()).not.toContain("No models available");
+				// Ctrl+D leaves, and the session ends with the client.
+				child.stdin.write("\x04");
+				await Promise.race([exited, pause(15_000)]);
+			} finally {
+				try {
+					process.kill(-(child.pid as number), "SIGKILL");
+				} catch {
+					// Gone already.
+				}
+			}
+		},
+		90_000,
+	);
 });
