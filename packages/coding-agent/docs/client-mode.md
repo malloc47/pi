@@ -63,6 +63,50 @@ The same extension can load in the session and in the client. Each half does its
 [`examples/client-mode/board.ts`](../examples/client-mode/board.ts) is one: a decision board that
 the session asks for and the client draws.
 
+### What the client's extensions hear
+
+The client's extensions hear the session's events as the session's own extensions do, in the same
+shapes and order:
+
+- `agent_start`, `agent_end`, `agent_settled`, and `turn_start`, whose `turnIndex` counts the
+  run's turns. A client that joins mid-run counts from there.
+- `message_start`, `message_update`, and `message_end`. A `message_update` carries the client's
+  snapshot of the streaming message, as `message` and as the delta's `partial`.
+- `tool_execution_start`, `tool_execution_update`, and `tool_execution_end`.
+- `session_info_changed` and `session_compact`.
+- `thinking_level_select`, on each change of the session's level, whoever made it.
+- `session_tree`, for a `/tree` move made in this client. RPC announces no other.
+- `ui_prompt_start` and `ui_prompt_end`, around each of the session's dialogs the client draws.
+
+They only observe. The session has already acted on its own extensions' answers and written what
+they made, so a client's handler's result is ignored. A `message_end` handler's returned message
+changes nothing, and each handler gets the session's message.
+
+A `message_end` reaches them once the mirror has the message's entry, so `ctx.sessionManager`
+has it. In the session, a `message_end` handler runs before the entry is written, since it may
+replace the message. Each event reaches them after they've handled the one before, on a chain of
+their own, so a slow handler never holds up drawing. A session's dialog waits for the events
+before it, so it's drawn after a tool call's row and heard after the call's start.
+
+What they don't hear, and why:
+
+- `turn_end` and `agent_before_settle`: these are the session's boundaries. Their handlers add the
+  session's entries and can continue its run. RPC carries none of their state (the context
+  preview, the entry ids).
+- `before_agent_start`, `context`, `context_with_system`, `before_provider_request`,
+  `before_provider_headers`, `after_provider_response`, `provider_stream_event`, and the cache
+  warming decision: these shape the session's model calls, which happen in its process.
+- `tool_call` and `tool_result`: these block and change the session's tool calls.
+- `session_before_switch`, `session_before_fork`, `session_before_compact`, and
+  `session_before_tree`: these can cancel what the session does.
+- `session_compact_failed`: RPC's `compaction_end` doesn't say whether the failed compaction's
+  content came from an extension (`fromExtension`).
+- A model change made anywhere but this client: RPC announces none.
+
+The rest are the client's own, as in any pi: `session_start` and `session_shutdown`, `input` for
+what's typed, `user_bash`, `model_select` for a change made here, `resources_discover`, and
+`remote_ui_request`.
+
 ## The relay
 
 ```ts
