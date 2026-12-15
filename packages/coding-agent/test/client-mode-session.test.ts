@@ -17,7 +17,7 @@ import type { Model } from "@earendil-works/pi-ai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
-import type { ExtensionUIContext } from "../src/core/extensions/index.ts";
+import type { ExtensionContext, ExtensionUIContext } from "../src/core/extensions/index.ts";
 import type { PromptTemplate } from "../src/core/prompt-templates.ts";
 import type { SessionEntry } from "../src/core/session-manager.ts";
 import { ClientModeError, connectRemote, RemoteAgentSession } from "../src/modes/client/remote-session.ts";
@@ -93,12 +93,45 @@ const sessionCommand = [
 	`--session-dir ${q(sessionsDir)}`,
 ].join(" ");
 
-/** What the client's own half did: its commands' runs, the input it heard, the run starts and model changes it heard, its notices, and the interactive mode's redraws. */
+/** The session events a local session's extensions hear that a client's hear too. */
+const HEARD = [
+	"agent_start",
+	"agent_end",
+	"agent_settled",
+	"turn_start",
+	"message_start",
+	"message_update",
+	"message_end",
+	"tool_execution_start",
+	"tool_execution_update",
+	"tool_execution_end",
+	"session_info_changed",
+	"thinking_level_select",
+	"session_compact",
+	"session_tree",
+	"ui_prompt_start",
+	"ui_prompt_end",
+] as const;
+
+/** An extension that writes down each of `HEARD` as it hears it, and what its session manager held then. */
+const recorder = (heard: string) => `import { appendFileSync } from "node:fs";
+export default function (pi) {
+	for (const type of ${JSON.stringify(HEARD)})
+		pi.on(type, (event) => void appendFileSync(${JSON.stringify(heard)}, JSON.stringify(event) + "\\n"));
+}
+`;
+
+/**
+ * What the client's own half did: its commands' runs, the input it heard, the run starts and model
+ * changes it heard, the session events it heard (with the ids of the entries its session manager
+ * held as it heard each), its notices, and the interactive mode's redraws.
+ */
 const client = {
 	ran: [] as string[],
 	inputs: [] as Array<{ text: string; source: string }>,
 	starts: 0,
 	selected: [] as string[],
+	heard: [] as Array<{ event: Rec; entries: string[] }>,
 	notices: [] as string[],
 	rebinds: 0,
 };
@@ -133,6 +166,19 @@ async function localRuntime(sessionManager: Harness["sessionManager"]): Promise<
 					pi.on("model_select", (event) => {
 						client.selected.push(`${event.source} ${event.model.provider}/${event.model.id}`);
 					});
+					// A handler that would replace each message in the session, before the one that writes down what was heard.
+					pi.on("message_end", (event) => ({
+						message: { ...event.message, content: [{ type: "text", text: "replaced" }] } as typeof event.message,
+					}));
+					const on = pi.on.bind(pi) as (
+						type: string,
+						handler: (event: Rec, ctx: ExtensionContext) => void,
+					) => void;
+					for (const type of HEARD)
+						on(type, (event, ctx) => {
+							const entries = ctx.sessionManager.getEntries().map((entry) => entry.id);
+							client.heard.push({ event: JSON.parse(JSON.stringify(event)), entries });
+						});
 				},
 			},
 		],
@@ -523,6 +569,64 @@ describe("client mode on a session in another process", () => {
 	}, 60_000);
 });
 
+describe("what a client's extensions hear of a session in another process", () => {
+	test("a run as the session's own extensions hear it, event for event in the same shapes, the wait on a tool's dialog included, but each message's end once the mirror has its entry", async () => {
+		const heardFile = join(scratch, "session-heard.jsonl");
+		const recorderPath = join(scratch, "recorder.ts");
+		writeFileSync(recorderPath, recorder(heardFile));
+		const board = join(root, "examples", "client-mode", "board.ts");
+		const target = await connectRemote(
+			{ command: `${sessionCommand} -e ${q(board)} -e ${q(recorderPath)}` },
+			clientDir,
+		);
+		const { host, session } = await attachClient(target, { ui: { input: async () => "1a, 2b" } });
+		try {
+			client.heard.length = 0;
+			// The scripted model calls the board tool, which asks the user, then answers what it said.
+			await session.prompt("put them on a board");
+			await until(() => client.heard.some(({ event }) => event.type === "agent_settled"));
+			const inSession = readFileSync(heardFile, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as Rec);
+			const here = client.heard.map(({ event }) => event);
+			// A turn's start is timed by each side's clock.
+			const timeless = (event: Rec) => (event.type === "turn_start" ? { ...event, timestamp: 0 } : event);
+			expect(here.map(timeless)).toEqual(inSession.map(timeless));
+			const types = here.map((event) => event.type);
+			for (const type of [
+				"message_update",
+				"message_end",
+				"tool_execution_start",
+				"tool_execution_end",
+				"ui_prompt_start",
+				"ui_prompt_end",
+			])
+				expect(types).toContain(type);
+			expect(here.filter((event) => event.type === "turn_start").map((event) => event.turnIndex)).toEqual([0, 1]);
+			// The session's extensions hear a message's end before its entry is written; a client's, after.
+			for (const { event, entries } of client.heard.filter(({ event }) => event.type === "message_end")) {
+				const written = session.sessionManager
+					.getEntries()
+					.find(
+						(entry) =>
+							entry.type === "message" &&
+							entry.message.role === event.message.role &&
+							entry.message.timestamp === event.message.timestamp,
+					);
+				expect(written).toBeDefined();
+				expect(entries).toContain(written?.id);
+			}
+			// What the client-half's message_end handler returned changed nothing in the session.
+			const messages = (await target.connection.request<{ messages: Rec[] }>({ type: "get_messages" })).messages;
+			expect(JSON.stringify(messages)).not.toContain("replaced");
+			expect(messages.at(-1)?.content[0].text).toMatch(/^Done\. The tool said: 1\. Design review/);
+		} finally {
+			await host.dispose();
+		}
+	}, 60_000);
+});
+
 describe("client mode on a scripted peer", () => {
 	test("a client that joins mid-run is told what's in flight once it has subscribed, after the entries it drew: the working indicator, a running tool's progress, the message being streamed", async () => {
 		const partial = {
@@ -679,6 +783,351 @@ describe("client mode on a scripted peer", () => {
 			"agent_end [x1 u1 c1 a1] a1",
 			"agent_settled [x1 u1 c1 a1] a1",
 		]);
+		await host.dispose();
+		await peer.close();
+	}, 30_000);
+
+	test("a client's extensions hear a run as the session's do: each message's start, its updates on the client's snapshot, its end once the mirror has its entry, a tool's progress, and the turns counted; what a message_end handler returns changes nothing", async () => {
+		const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } };
+		const reply = { api: "faux", provider: "faux", model: "faux-1", usage };
+		const user = { role: "user", content: [{ type: "text", text: "look it up" }], timestamp: 2000 };
+		const call = { type: "toolCall", id: "call-1", name: "lookup", arguments: { q: "x" } };
+		const asking = {
+			role: "assistant",
+			content: [{ type: "text", text: "Looking." }, call],
+			...reply,
+			stopReason: "toolUse",
+			timestamp: 2001,
+		};
+		const found = { content: [{ type: "text", text: "found" }], details: {} };
+		const result = {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "lookup",
+			content: found.content,
+			isError: false,
+			timestamp: 2002,
+		};
+		const answer = {
+			role: "assistant",
+			content: [{ type: "text", text: "Found it." }],
+			...reply,
+			stopReason: "stop",
+			timestamp: 2003,
+		};
+		const entry = (id: string, parentId: string | null, message: Rec) =>
+			({ id, parentId, timestamp: new Date(0).toISOString(), type: "message", message }) as SessionEntry;
+		// All of them written by the time the client first looks, as a session that's ahead of what it has said.
+		const written = [
+			entry("u1", null, user),
+			entry("a1", "u1", asking),
+			entry("t1", "a1", result),
+			entry("a2", "t1", answer),
+		];
+		let prompted = false;
+		const since = (id: string | undefined) => {
+			const all = prompted ? written : [];
+			const from = id === undefined ? 0 : all.findIndex((e) => e.id === id) + 1;
+			return { entries: all.slice(from), leafId: all.at(-1)?.id ?? null };
+		};
+		// What RPC sends of the run: its deltas without the snapshot, a toolcall_start with the call's id and name.
+		const update = (assistantMessageEvent: Rec) => ({ type: "message_update", usage, assistantMessageEvent });
+		const run = [
+			{ type: "agent_start" },
+			{ type: "turn_start" },
+			{ type: "message_start", message: user },
+			{ type: "message_end", message: user },
+			{ type: "message_start", message: { ...asking, content: [] } },
+			update({ type: "text_start", contentIndex: 0 }),
+			update({ type: "text_delta", contentIndex: 0, delta: "Looking." }),
+			update({ type: "text_end", contentIndex: 0, content: "Looking." }),
+			update({ type: "toolcall_start", contentIndex: 1, id: "call-1", toolName: "lookup" }),
+			update({ type: "toolcall_delta", contentIndex: 1, delta: '{"q":"x"}' }),
+			update({ type: "toolcall_end", contentIndex: 1, toolCall: call }),
+			{ type: "message_end", message: asking },
+			{ type: "tool_execution_start", toolCallId: "call-1", toolName: "lookup", args: { q: "x" } },
+			{
+				type: "tool_execution_update",
+				toolCallId: "call-1",
+				toolName: "lookup",
+				args: { q: "x" },
+				partialResult: { content: [{ type: "text", text: "half" }] },
+			},
+			{
+				type: "tool_execution_end",
+				toolCallId: "call-1",
+				toolName: "lookup",
+				result: found,
+				isError: false,
+				durationMs: 5,
+			},
+			{ type: "message_start", message: result },
+			{ type: "message_end", message: result },
+			{ type: "turn_end", message: asking, toolResults: [result] },
+			{ type: "turn_start" },
+			{ type: "message_start", message: { ...answer, content: [] } },
+			update({ type: "text_start", contentIndex: 0 }),
+			update({ type: "text_delta", contentIndex: 0, delta: "Found it." }),
+			{ type: "message_end", message: answer },
+			{ type: "turn_end", message: answer, toolResults: [] },
+			{ type: "agent_end", messages: [user, asking, result, answer], willRetry: false },
+			{ type: "agent_settled", aborted: false },
+		];
+		const peer = await scriptedPeer(
+			(command) => {
+				if (command.type === "get_entries") return { data: since(command.since) };
+				if (command.type === "prompt") {
+					prompted = true;
+					return { data: { disposition: "started" } };
+				}
+				return attachReads(command);
+			},
+			(command) => (command.type === "prompt" ? run : []),
+		);
+		const { host, session, events } = await attachClient(await connectRemote({ socket: peer.path }, clientDir));
+		client.heard.length = 0;
+		await session.prompt("look it up");
+		await until(() => client.heard.some(({ event }) => event.type === "agent_settled"));
+		const heard = client.heard;
+		const role = (event: Rec) => (event.message?.role ? `:${event.message.role}` : "");
+		expect(heard.map(({ event, entries }) => `${event.type}${role(event)} [${entries.join(" ")}]`)).toEqual([
+			"agent_start []",
+			"turn_start []",
+			"message_start:user []",
+			// A message's end once the mirror has its entry.
+			"message_end:user [u1]",
+			"message_start:assistant [u1]",
+			...Array(6).fill("message_update:assistant [u1]"),
+			"message_end:assistant [u1 a1]",
+			"tool_execution_start [u1 a1]",
+			"tool_execution_update [u1 a1]",
+			"tool_execution_end [u1 a1]",
+			"message_start:toolResult [u1 a1]",
+			"message_end:toolResult [u1 a1 t1]",
+			"turn_start [u1 a1 t1]",
+			"message_start:assistant [u1 a1 t1]",
+			"message_update:assistant [u1 a1 t1]",
+			"message_update:assistant [u1 a1 t1]",
+			"message_end:assistant [u1 a1 t1 a2]",
+			"agent_end [u1 a1 t1 a2]",
+			"agent_settled [u1 a1 t1 a2]",
+		]);
+		// In the order the listeners heard them, but for turn_end, a boundary of the session's.
+		const told = new Set<string>(HEARD);
+		expect(heard.map(({ event }) => event.type)).toEqual(
+			events.map((event) => event.type).filter((type) => told.has(type)),
+		);
+		// Each as the session builds it for its extensions: the turn's index, an update with the
+		// client's snapshot as its message and as the delta's partial, the delta without what RPC adds.
+		const of = (type: string) => heard.filter(({ event }) => event.type === type).map(({ event }) => event);
+		expect(of("turn_start").map((event) => [Object.keys(event).sort(), event.turnIndex])).toEqual([
+			[["timestamp", "turnIndex", "type"], 0],
+			[["timestamp", "turnIndex", "type"], 1],
+		]);
+		const updates = of("message_update");
+		for (const event of updates) {
+			expect(Object.keys(event).sort()).toEqual(["assistantMessageEvent", "message", "type"]);
+			expect(event.assistantMessageEvent.partial).toEqual(event.message);
+		}
+		expect(Object.keys(updates[3].assistantMessageEvent).sort()).toEqual(["contentIndex", "partial", "type"]);
+		expect(updates[1].message.content).toEqual([{ type: "text", text: "Looking." }]);
+		expect(updates[4].message.content[1]).toEqual({ ...call, arguments: { q: "x" } });
+		expect(updates[5].message.content).toEqual(asking.content);
+		expect(of("tool_execution_update")[0]).toEqual({
+			type: "tool_execution_update",
+			toolCallId: "call-1",
+			toolName: "lookup",
+			args: { q: "x" },
+			partialResult: { content: [{ type: "text", text: "half" }] },
+		});
+		expect(of("tool_execution_end")[0]).toEqual({
+			type: "tool_execution_end",
+			toolCallId: "call-1",
+			toolName: "lookup",
+			result: found,
+			isError: false,
+			durationMs: 5,
+		});
+		// The message_end handler before the one that wrote these down returned a replacement: each
+		// heard the session's message, and the listeners and the mirror have it too.
+		expect(of("message_end").map((event) => event.message)).toEqual([user, asking, result, answer]);
+		expect(events.filter((event) => event.type === "message_end").map((event) => event.message)).toEqual([
+			user,
+			asking,
+			result,
+			answer,
+		]);
+		expect(
+			session.sessionManager.getEntries().map((e) => (e as Extract<SessionEntry, { type: "message" }>).message),
+		).toEqual([user, asking, result, answer]);
+		// And the client sent the session nothing of it: only the prompt, and its reads.
+		expect(peer.received.map((command) => command.type).filter((type) => !type.startsWith("get_"))).toEqual([
+			"prompt",
+		]);
+		await host.dispose();
+		await peer.close();
+	}, 30_000);
+
+	test("a client's extensions hear the session's name, thinking level, and compaction, a /tree move made here, and the session waiting on a dialog, as the session's do", async () => {
+		const at = new Date(0).toISOString();
+		const user = { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 3000 };
+		const written: SessionEntry[] = [
+			{ id: "u1", parentId: null, timestamp: at, type: "message", message: user } as SessionEntry,
+		];
+		let leaf: string | null = "u1";
+		const write = (entry: Rec) => {
+			written.push(entry as SessionEntry);
+			leaf = entry.id;
+		};
+		const since = (id: string | undefined) => {
+			const from = id === undefined ? 0 : written.findIndex((e) => e.id === id) + 1;
+			return { entries: written.slice(from), leafId: leaf };
+		};
+		const compacted = { summary: "so far", firstKeptEntryId: "u1", tokensBefore: 100 };
+		const peer = await scriptedPeer(
+			(command) => {
+				switch (command.type) {
+					case "get_entries":
+						return { data: since(command.since) };
+					case "set_session_name":
+						write({ id: "s1", parentId: leaf, timestamp: at, type: "session_info", name: command.name });
+						return { data: undefined };
+					case "set_thinking_level":
+					case "abort":
+						return { data: undefined };
+					case "compact":
+						if (command.customInstructions === "fail") return { error: "Compaction failed" };
+						write({ id: "c1", parentId: leaf, timestamp: at, type: "compaction", ...compacted, fromHook: true });
+						return { data: compacted };
+					case "navigate_tree":
+						write({
+							id: "b1",
+							parentId: command.targetId,
+							timestamp: at,
+							type: "branch_summary",
+							fromId: "c1",
+							summary: "the other branch",
+							fromHook: false,
+						});
+						return { data: { cancelled: false } };
+				}
+				return attachReads(command);
+			},
+			(command) => {
+				switch (command.type) {
+					case "set_session_name":
+						return [{ type: "session_info_changed", name: command.name }];
+					case "set_thinking_level":
+						// The session's level changes, then again, as by another client.
+						return [
+							{ type: "thinking_level_changed", level: command.level },
+							{ type: "thinking_level_changed", level: "low" },
+						];
+					case "compact":
+						return command.customInstructions === "fail"
+							? [
+									{ type: "compaction_start", reason: "manual" },
+									{
+										type: "compaction_end",
+										reason: "manual",
+										result: undefined,
+										aborted: false,
+										willRetry: false,
+										errorMessage: "Compaction failed",
+									},
+								]
+							: [
+									{ type: "compaction_start", reason: "manual" },
+									{
+										type: "compaction_end",
+										reason: "manual",
+										result: compacted,
+										aborted: false,
+										willRetry: false,
+									},
+								];
+					case "abort":
+						return [
+							{
+								type: "extension_ui_request",
+								id: "ask-1",
+								method: "select",
+								title: "Which one?",
+								options: ["this", "that"],
+							},
+						];
+				}
+				return [];
+			},
+		);
+		const { host, session } = await attachClient(await connectRemote({ socket: peer.path }, clientDir), {
+			ui: { select: async () => "that" },
+		});
+		client.heard.length = 0;
+		const seen = () => client.heard.map(({ event, entries }) => ({ event, entries }));
+
+		session.setSessionName("renamed");
+		await until(() => client.heard.length === 1);
+		expect(seen()).toEqual([{ event: { type: "session_info_changed", name: "renamed" }, entries: ["u1", "s1"] }]);
+
+		client.heard.length = 0;
+		session.setThinkingLevel("high");
+		await until(() => client.heard.length === 2);
+		expect(seen().map(({ event }) => event)).toEqual([
+			{ type: "thinking_level_select", level: "high", previousLevel: "off" },
+			{ type: "thinking_level_select", level: "low", previousLevel: "high" },
+		]);
+
+		client.heard.length = 0;
+		await session.compact();
+		await until(() => client.heard.length === 1);
+		const [compaction] = seen();
+		expect(compaction.event).toEqual({
+			type: "session_compact",
+			compactionEntry: { id: "c1", parentId: "s1", timestamp: at, type: "compaction", ...compacted, fromHook: true },
+			fromExtension: true,
+			reason: "manual",
+			willRetry: false,
+		});
+		expect(compaction.entries).toEqual(["u1", "s1", "c1"]);
+		// One that failed: the session's extensions hear session_compact_failed, which RPC can't make whole.
+		client.heard.length = 0;
+		await session.compact("fail").catch(() => {});
+		await until(
+			() => !session.isCompacting && peer.received.some((command) => command.customInstructions === "fail"),
+		);
+		await new Promise((done) => setTimeout(done, 200));
+		expect(client.heard).toEqual([]);
+
+		// A /tree move made here, heard before navigateTree returns, with the branch's summary it wrote.
+		client.heard.length = 0;
+		await session.navigateTree("u1", { summarize: true });
+		expect(seen()).toEqual([
+			{
+				event: {
+					type: "session_tree",
+					newLeafId: "b1",
+					oldLeafId: "c1",
+					summaryEntry: written.at(-1),
+					fromExtension: false,
+				},
+				entries: ["u1", "s1", "c1", "b1"],
+			},
+		]);
+
+		// A dialog of the session's, drawn here by pi: the client's extensions hear it waiting on the user.
+		client.heard.length = 0;
+		await session.abort();
+		await until(() => peer.received.some((command) => command.type === "extension_ui_response"));
+		await until(() => client.heard.length === 2);
+		expect(seen().map(({ event }) => event)).toEqual([
+			{ type: "ui_prompt_start", reason: "ui_prompt", kind: "select", title: "Which one?" },
+			{ type: "ui_prompt_end", reason: "ui_prompt", kind: "select", title: "Which one?" },
+		]);
+		expect(peer.received.find((command) => command.type === "extension_ui_response")).toMatchObject({
+			id: "ask-1",
+			value: "that",
+		});
 		await host.dispose();
 		await peer.close();
 	}, 30_000);

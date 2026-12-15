@@ -7,6 +7,9 @@
  *   what's in flight for a client that joins mid-run: a running tool's progress, the message being
  *   streamed, the working indicator) reaches it, in order, after the entries it follows. An entry an
  *   event announces is mirrored with that event, not before, though the session wrote it sooner;
+ * - the client's extensions hear the session's events as the session's own extensions do, built
+ *   the same way and in order, but only to observe: the session has already acted on its own
+ *   extensions' answers;
  * - it forwards what the user does (prompt, steer, abort, model and thinking changes), the
  *   client's extensions hearing what's typed first (the input event) and the model it chose
  *   (model_select), as they would in the session;
@@ -43,11 +46,17 @@ import type {
 	SessionStats,
 } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
-import type { ExtensionRunner, ExtensionUIContext, InputSource, ResolvedCommand } from "../../core/extensions/index.ts";
+import type {
+	ExtensionEvent,
+	ExtensionRunner,
+	ExtensionUIContext,
+	InputSource,
+	ResolvedCommand,
+} from "../../core/extensions/index.ts";
 import type { ModelRuntime } from "../../core/model-runtime.ts";
 import { expandPromptTemplate, type PromptTemplate } from "../../core/prompt-templates.ts";
 import type { ResourceLoader } from "../../core/resource-loader.ts";
-import { type SessionEntry, SessionManager } from "../../core/session-manager.ts";
+import { type BranchSummaryEntry, type SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import type { Skill } from "../../core/skills.ts";
 import { BUILTIN_SLASH_COMMANDS, type SlashCommandInfo } from "../../core/slash-commands.ts";
 import type { RpcContextFiles, RpcExtensionUIRequest, RpcSessionState, RpcSlashCommand } from "../rpc/rpc-types.ts";
@@ -107,17 +116,6 @@ function startFailure(options: { command?: string; socket?: string }, error: unk
 	return `Client mode couldn't open the session \`${options.command}\` runs: ${why}.`;
 }
 
-/** The session events a client extension hears, as it would in the session: they only observe. */
-const OBSERVED = new Set([
-	"agent_start",
-	"agent_end",
-	"agent_settled",
-	"turn_start",
-	"message_start",
-	"tool_execution_start",
-	"tool_execution_end",
-]);
-
 const notCarried = (what: string) => new Error(`${what} isn't carried to the session in client mode`);
 
 /**
@@ -131,6 +129,11 @@ const REFUSED = {
 		"/import isn't carried in client mode: the file is on this side, and the client sends the session no files. Import it in the session's own pi.",
 	setup: "Client mode can't run a new session's setup or callback here: the new session is the session's.",
 } as const;
+
+/** A nested call's parent (a call another tool made), on its tool events, as the session's extensions hear it. */
+function nested(event: Rec): { parentToolCallId?: string } {
+	return event.parentToolCallId === undefined ? {} : { parentToolCallId: event.parentToolCallId };
+}
 
 /** Finds the entry the session writes for a message at its message_end: a custom message's, or another's by its role and time. */
 function writtenFor(message: Rec): (entry: SessionEntry) => boolean {
@@ -182,6 +185,12 @@ export class RemoteAgentSession {
 	private follow: (() => void) | undefined;
 	/** Whether a run was going when the client attached (a relay's replay of it starts with its agent_start). */
 	private midRun = false;
+	/** What the client's extensions hear, one event after another, each once the last one's handlers are done. */
+	private heard: Promise<void> = Promise.resolve();
+	/** The run's turns so far, counted as the session counts them for its extensions' turn_start. */
+	private turnIndex = 0;
+	/** The thinking level the client's extensions last heard of, the previous level of the next change. */
+	private heardLevel!: ThinkingLevel;
 	private readonly dialogs = new Map<string, AbortController>();
 	/** Dialogs that come before the TUI has bound (a late client's waiting ones) wait for it. */
 	private bound!: () => void;
@@ -209,6 +218,7 @@ export class RemoteAgentSession {
 			),
 		]);
 		remote.state_ = state;
+		remote.heardLevel = state.thinkingLevel;
 		remote.midRun = state.isStreaming;
 		// The local session's own bookkeeping (its model and thinking entries) is replaced by the
 		// session's, and the mirror takes the session's id and directory.
@@ -396,9 +406,12 @@ export class RemoteAgentSession {
 	}
 
 	/** Runs `step` in turn with the events, so a catch-up after a command doesn't race theirs. */
-	private inTurn(step: () => Promise<void>): Promise<void> {
+	private inTurn<T>(step: () => Promise<T>): Promise<T> {
 		const turn = this.chain.then(step);
-		this.chain = turn.catch((error) => this.report(error));
+		this.chain = turn.then(
+			() => {},
+			(error) => this.report(error),
+		);
 		return turn;
 	}
 
@@ -409,8 +422,9 @@ export class RemoteAgentSession {
 	 * the message it answers), and those wait for their own events, so the mirror never holds what
 	 * the listeners haven't been told of, and what draws from it doesn't draw it twice. When it isn't
 	 * there (an entry the session didn't write), or the session had to be read whole, all of them.
+	 * Returns the entries it took.
 	 */
-	private async catchUp(through?: (entry: SessionEntry) => boolean): Promise<void> {
+	private async catchUp(through?: (entry: SessionEntry) => boolean): Promise<SessionEntry[]> {
 		let result: { entries: SessionEntry[]; leafId: string | null };
 		let whole = false;
 		try {
@@ -429,6 +443,7 @@ export class RemoteAgentSession {
 		}
 		this.sessionManager.mirrorEntries(entries, { leafId });
 		this.lastEntryId = entries.at(-1)?.id ?? this.lastEntryId;
+		return entries;
 	}
 
 	private async apply(record: Rec): Promise<void> {
@@ -436,9 +451,13 @@ export class RemoteAgentSession {
 		switch (record.type) {
 			case "agent_start":
 				this.state_.isStreaming = true;
+				this.turnIndex = 0;
 				break;
 			case "agent_end":
 				this.state_.isStreaming = false;
+				break;
+			case "turn_end":
+				this.turnIndex++;
 				break;
 			case "queue_update":
 				this.steering = record.steering;
@@ -447,10 +466,21 @@ export class RemoteAgentSession {
 			case "compaction_start":
 				this.state_.isCompacting = true;
 				break;
-			case "compaction_end":
+			case "compaction_end": {
 				this.state_.isCompacting = false;
-				await this.catchUp((entry) => entry.type === "compaction");
+				const taken = await this.catchUp((entry) => entry.type === "compaction");
+				// The session's extensions hear of a compaction that wrote its entry, here once the mirror has it.
+				const entry = record.result ? taken.findLast((entry) => entry.type === "compaction") : undefined;
+				if (entry)
+					void this.observe({
+						type: "session_compact",
+						compactionEntry: entry,
+						fromExtension: entry.fromHook ?? false,
+						reason: record.reason,
+						willRetry: record.willRetry,
+					});
 				break;
+			}
 			case "entry_appended":
 				await this.catchUp((entry) => entry.id === record.entry?.id);
 				break;
@@ -462,6 +492,14 @@ export class RemoteAgentSession {
 				break;
 			case "thinking_level_changed":
 				this.state_.thinkingLevel = record.level;
+				// The session's extensions hear each change of its level, whoever made it.
+				if (record.level !== this.heardLevel)
+					void this.observe({
+						type: "thinking_level_select",
+						level: record.level,
+						previousLevel: this.heardLevel,
+					});
+				this.heardLevel = record.level;
 				break;
 			case "session_info_changed":
 				this.state_.sessionName = record.name;
@@ -492,10 +530,18 @@ export class RemoteAgentSession {
 				this.streaming = undefined;
 				break;
 		}
-		// A settled run is caught up before anyone hears of it; a message's entry, after.
+		// A settled run is caught up before anyone hears of it; a message's entry, after. The
+		// client's extensions hear of a message's end once the mirror has its entry, so a handler
+		// reading ctx.sessionManager finds it there.
 		if (record.type === "agent_settled") await this.settle();
 		this.emit(event);
-		if (record.type === "message_end") await this.catchUp(writtenFor(record.message));
+		if (record.type === "message_end") {
+			try {
+				await this.catchUp(writtenFor(record.message));
+			} finally {
+				void this.observe({ type: "message_end", message: record.message });
+			}
+		}
 		if (record.type === "agent_settled") for (const resolve of this.settledWaiters.splice(0)) resolve();
 	}
 
@@ -510,17 +556,99 @@ export class RemoteAgentSession {
 	}
 
 	private emit(event: AgentSessionEvent): void {
+		const heard = this.heardOf(event);
 		// The run going when the client attached had its entries and waiting tools drawn from the
 		// snapshot, so its agent_start (a relay's replay) goes to the client's extensions alone: the
 		// interactive mode would clear those tools' rows with it, and their progress would find none.
 		if (this.midRun && event.type === "agent_start") {
 			this.midRun = false;
-			void this.local.extensionRunner.emit(event as never);
+			if (heard) void this.observe(heard);
 			return;
 		}
 		if (event.type === "agent_end" || event.type === "agent_settled") this.midRun = false;
 		for (const listener of this.listeners) listener(event);
-		if (OBSERVED.has(event.type)) void this.local.extensionRunner.emit(event as never);
+		if (heard) void this.observe(heard);
+	}
+
+	/**
+	 * The event the client's extensions hear for a session event the listeners hear, built as the
+	 * session builds it for its own extensions (`_emitExtensionEvent`), or nothing. message_end isn't
+	 * here: they hear it once the mirror has the message's entry (`apply`). So aren't the session's
+	 * compaction and thinking level, which they hear as session_compact and thinking_level_select.
+	 * What they never hear, and why, is in docs/client-mode.md.
+	 */
+	private heardOf(event: Rec): ExtensionEvent | undefined {
+		switch (event.type) {
+			case "agent_start":
+				return { type: "agent_start" };
+			case "agent_end":
+				return { type: "agent_end", messages: event.messages };
+			case "agent_settled":
+				return { type: "agent_settled", aborted: event.aborted };
+			case "turn_start":
+				return { type: "turn_start", turnIndex: this.turnIndex, timestamp: Date.now() };
+			case "message_start":
+				return { type: "message_start", message: event.message };
+			case "message_update": {
+				// The client's snapshot of the streaming message, which RPC's delta leaves out (`partial`)
+				// for the client to rebuild, and the delta as the session's extensions hear it, without
+				// the call's id and name RPC adds to a toolcall_start in place of that snapshot.
+				const { id: _id, toolName: _toolName, ...delta } = event.assistantMessageEvent;
+				const wire = event.assistantMessageEvent.type === "toolcall_start" ? delta : event.assistantMessageEvent;
+				return {
+					type: "message_update",
+					message: event.message,
+					assistantMessageEvent: { ...wire, partial: event.message },
+				};
+			}
+			case "tool_execution_start":
+				return {
+					type: "tool_execution_start",
+					toolCallId: event.toolCallId,
+					toolName: event.toolName,
+					args: event.args,
+					...nested(event),
+				};
+			case "tool_execution_update":
+				return {
+					type: "tool_execution_update",
+					toolCallId: event.toolCallId,
+					toolName: event.toolName,
+					args: event.args,
+					partialResult: event.partialResult,
+					...nested(event),
+				};
+			case "tool_execution_end":
+				return {
+					type: "tool_execution_end",
+					toolCallId: event.toolCallId,
+					toolName: event.toolName,
+					result: event.result,
+					isError: event.isError,
+					...(event.durationMs === undefined ? {} : { durationMs: event.durationMs }),
+					...nested(event),
+				};
+			case "session_info_changed":
+				return { type: "session_info_changed", name: event.name };
+		}
+		return undefined;
+	}
+
+	/**
+	 * Tells the client's extensions of a session event, after what they heard before it, as the
+	 * session's are told one event at a time. Off the events' own chain, so drawing never waits on
+	 * a handler. What a handler returns (message_end's replacement message, say) is ignored: the
+	 * session has already acted on its own extensions' answers.
+	 */
+	private observe(event: ExtensionEvent): Promise<void> {
+		const told = this.heard
+			.then(() => this.local.extensionRunner.emit(event as never))
+			.then(
+				() => {},
+				(error) => this.report(error),
+			);
+		this.heard = told;
+		return told;
 	}
 
 	private snapshot(): AssistantMessage {
@@ -779,18 +907,33 @@ export class RemoteAgentSession {
 
 	/**
 	 * /tree's move: the session moves its leaf (and writes the branch's summary, if asked), and the
-	 * mirror catches up before the interactive mode draws the branch again.
+	 * mirror catches up before the interactive mode draws the branch again. The client's extensions
+	 * hear of it (session_tree) as the session's do, once the mirror has moved, before it's drawn.
 	 */
 	async navigateTree(
 		targetId: string,
 		options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},
 	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean }> {
+		const oldLeafId = this.sessionManager.getLeafId();
+		const known = new Set(this.sessionManager.getEntries().map((entry) => entry.id));
 		const result = await this.connection.request<{ editorText?: string; cancelled: boolean; aborted?: boolean }>({
 			type: "navigate_tree",
 			targetId,
 			...options,
 		});
-		if (!result.cancelled && !result.aborted) await this.inTurn(() => this.catchUp());
+		if (result.cancelled || result.aborted) return result;
+		await this.inTurn(() => this.catchUp());
+		// The branch's summary, when the move wrote one: the one entry of its kind the mirror didn't have.
+		const summaryEntry = this.sessionManager
+			.getEntries()
+			.find((entry): entry is BranchSummaryEntry => entry.type === "branch_summary" && !known.has(entry.id));
+		await this.observe({
+			type: "session_tree",
+			newLeafId: this.sessionManager.getLeafId(),
+			oldLeafId,
+			summaryEntry,
+			fromExtension: summaryEntry ? (summaryEntry.fromHook ?? false) : undefined,
+		});
 		return result;
 	}
 	/** A label, set or cleared in the session (/tree's label editor, pi.setLabel). */
@@ -1066,7 +1209,11 @@ export class RemoteAgentSession {
 	// ---------------------------------------------------------------------------------------------
 
 	private async dialog(request: RpcExtensionUIRequest): Promise<void> {
+		// What the session sent before this is drawn, and heard by the client's extensions, first: a
+		// dialog a tool asks for comes after its call's row, and after the extensions heard it start.
+		const before = Promise.all([this.chain, this.heard]);
 		await this.uiBound;
+		await before;
 		// Bound by now: bindExtensions sets it before releasing uiBound.
 		const ui = this.ui!;
 		switch (request.method) {
@@ -1115,18 +1262,22 @@ export class RemoteAgentSession {
 			});
 			let answer: { value?: string; confirmed?: boolean; cancelled?: boolean } | undefined = claimed;
 			if (!answer && !signal.aborted) {
+				// Through the extensions' own UI, so they hear the session waiting on the user
+				// (ui_prompt_start and ui_prompt_end), as the session's do.
+				const runner = this.local.extensionRunner;
+				const prompts = runner.hasUI() ? runner.getUIContext() : ui;
 				switch (request.method) {
 					case "select":
-						answer = { value: await ui.select(request.title, request.options, { signal, timeout }) };
+						answer = { value: await prompts.select(request.title, request.options, { signal, timeout }) };
 						break;
 					case "confirm":
-						answer = { confirmed: await ui.confirm(request.title, request.message, { signal, timeout }) };
+						answer = { confirmed: await prompts.confirm(request.title, request.message, { signal, timeout }) };
 						break;
 					case "input":
-						answer = { value: await ui.input(request.title, request.placeholder, { signal, timeout }) };
+						answer = { value: await prompts.input(request.title, request.placeholder, { signal, timeout }) };
 						break;
 					case "editor":
-						answer = { value: await ui.editor(request.title, request.prefill) };
+						answer = { value: await prompts.editor(request.title, request.prefill) };
 						break;
 				}
 			}
@@ -1228,6 +1379,7 @@ export class RemoteAgentSession {
 		if (result.cancelled) return result;
 		await this.inTurn(async () => {
 			this.state_ = await this.connection.request<RpcSessionState>({ type: "get_state" });
+			this.heardLevel = this.state_.thinkingLevel;
 			this.lastEntryId = undefined;
 			this.sessionManager.mirrorEntries([], {
 				replace: true,
